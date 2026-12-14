@@ -11,7 +11,7 @@ go_library(
     visibility = ["//visibility:public"],
     deps = [
         "//src/acme",
-        "//src/internal/util",
+        "//src/proxy/pool",
         "//src/proxy/vhost/meter",
         "//types",
         "//wireguard",

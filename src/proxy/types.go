@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 
 	"github.com/aquaduct-dev/weft/src/internal/constants"
-	"github.com/aquaduct-dev/weft/src/internal/util"
+	"github.com/aquaduct-dev/weft/src/proxy/pool"
 	"github.com/aquaduct-dev/weft/src/proxy/vhost/meter"
 	"github.com/aquaduct-dev/weft/wireguard"
 	"github.com/rs/zerolog/log"
@@ -46,16 +46,15 @@ type TCPProxy struct {
 	bytesRx    atomic.Uint64
 	bytesTx    atomic.Uint64
 	instanceId string
-	// cleanup is called when the tunnel destination becomes unreachable.
-	cleanup func(tunnelName string)
-	// dialFailures tracks consecutive upstream-dial failures so a transient
-	// outage doesn't tear the tunnel down (F-9). Lazy-initialised by
-	// constructProxy via newTCPProxy / inferred default in StartProxy.
-	dialFailures *util.FailureTracker
+	// pool holds the tunnel endpoints new connections are dialed to.
+	pool *pool.Pool
+	// closed stops the accept loop once Close has run.
+	closed atomic.Bool
 }
 
 // Close closes the TCPProxy listener.
 func (p *TCPProxy) Close() error {
+	p.closed.Store(true)
 	if p.Listener == nil {
 		return nil
 	}
@@ -137,6 +136,8 @@ type UDPProxy struct {
 	bytesRx    atomic.Uint64
 	bytesTx    atomic.Uint64
 	instanceId string
+	// pool holds the tunnel endpoints new sessions are dialed to.
+	pool *pool.Pool
 }
 
 // Close closes the UDPProxy connection.

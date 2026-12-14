@@ -29,13 +29,16 @@ func (s *Server) HealthcheckHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	p, exists := s.Store.GetPeer(proxyName)
+	// A replica checks in for its own endpoint; a 404 tells it the server
+	// has forgotten that endpoint and it should register again.
+	key := endpointKey(proxyName, req.InstanceID)
+	p, exists := s.Store.GetPeer(key)
 	if !exists {
-		http.Error(w, fmt.Sprintf("Proxy '%s' not found", proxyName), http.StatusNotFound)
+		http.Error(w, fmt.Sprintf("Proxy '%s' not found", key), http.StatusNotFound)
 		return
 	}
 
-	s.Store.SetLastSeen(proxyName, time.Now())
+	s.Store.SetLastSeen(key, time.Now())
 
 	resp := types.HealthcheckResponse{
 		Status:  "healthy",

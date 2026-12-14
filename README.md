@@ -136,6 +136,41 @@ Matchers can be easily combined just by including the URL components.  For examp
 
 `weft tunnel weft://secret@1.2.3.4 http://localhost:8080/api?query=true#X-Forwarded-For=!del&Authorization=+auth https://my-app.example.com/api/v1/`
 
+#### Redundant tunnels (`--replica`)
+
+Run the same tunnel from several machines so the route stays up when one of
+them goes away:
+
+`weft tunnel --replica weft://secret@1.2.3.4 http://localhost:8080 https://my-app.example.com`
+
+The first client to register a tunnel name decides whether it is a replica
+route; every later client for that name must pass the same `--replica` setting
+and serve the same route and local URL, or the server refuses it with 409. The
+server spreads new connections across the replicas, retries a failed
+connection on another replica, and stops routing to a replica within a few
+seconds of its traffic stopping. Without `--replica` a second client for a live
+tunnel is refused, as before.
+
+If the server forgets a tunnel (for example after it restarts), the client
+registers it again instead of exiting.
+
+#### Many tunnels from one file (`--config`)
+
+`weft tunnel --config tunnels.json --health-addr :8080`
+
+runs every tunnel in the file and follows changes to it, adding, removing and
+replacing tunnels without a restart:
+
+```json
+{"tunnels": [
+  {"name": "web", "server": "weft://secret@1.2.3.4", "local": "http://web:80",
+   "remote": "https://example.com", "replica": true}
+]}
+```
+
+`--health-addr` serves `/healthz`, `/readyz` (ready once every tunnel has
+tried to register) and `/status` (one JSON entry per tunnel).
+
 ### Other Commands
 
 **List Tunnels:**

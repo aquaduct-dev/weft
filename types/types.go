@@ -33,6 +33,17 @@ type ConnectRequest struct {
 
 	// ProxiedUpstream is the source URL of the tunnel.
 	ProxiedUpstream string `json:"proxied_upstream,omitempty"`
+
+	// Replica marks a route that several clients may serve at once (the
+	// client's --replica flag). The first client to register a tunnel name
+	// sets it; every later client for that name must send the same value and
+	// the same route. Replicas each get their own WireGuard address and the
+	// server spreads connections across them, failing over when one stops.
+	Replica bool `json:"replica,omitempty"`
+	// InstanceID identifies one replica of the tunnel. Required with Replica
+	// and ignored without it. A replica reconnecting with the same InstanceID
+	// replaces its own earlier registration.
+	InstanceID string `json:"instance_id,omitempty"`
 }
 
 // ConnectResponse is the response body for the /connect endpoint.
@@ -53,6 +64,16 @@ type HealthcheckRequest struct {
 	// it; it echoes it back inside HealthcheckResponse.Message. The client
 	// sends the tunnel name and a timestamp.
 	Message string `json:"message,omitempty"`
+	// InstanceID names the replica being checked; empty for a tunnel
+	// registered without --replica.
+	InstanceID string `json:"instance_id,omitempty"`
+}
+
+// ShutdownRequest is the optional body of POST /shutdown. With InstanceID set
+// only that replica is removed and the route stays up while other replicas
+// serve it; without a body the whole tunnel is removed.
+type ShutdownRequest struct {
+	InstanceID string `json:"instance_id,omitempty"`
 }
 
 // HealthcheckResponse is the response body for health checks.

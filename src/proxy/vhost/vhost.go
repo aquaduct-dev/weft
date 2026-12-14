@@ -25,7 +25,7 @@ import (
 	stdlog "log"
 
 	"github.com/aquaduct-dev/weft/src/acme"
-	"github.com/aquaduct-dev/weft/src/internal/util"
+	"github.com/aquaduct-dev/weft/src/proxy/pool"
 	"github.com/aquaduct-dev/weft/src/proxy/vhost/meter"
 	"github.com/aquaduct-dev/weft/types"
 	"github.com/aquaduct-dev/weft/wireguard"
@@ -209,7 +209,10 @@ type RouteConfig struct {
 	Matchers   map[string]string
 	Modifiers  map[string]string
 	Target     *url.URL
-	Device     *wireguard.UserspaceDevice
+	// Pool, when set, holds the tunnel endpoints that serve Target; every
+	// upstream connection is dialed to one of them instead of Target's host.
+	Pool   *pool.Pool
+	Device *wireguard.UserspaceDevice
 
 	// Optional TLS/ACME config
 	CertPEM   string
@@ -640,45 +643,45 @@ type WGAwareRoundTripper struct {
 	http.RoundTripper
 	device    *wireguard.UserspaceDevice
 	target    *url.URL
-	cleanup   func(tunnelName string)
 	proxyName string
 	transport *http.Transport
 }
 
-// HTTPDialFailureThreshold and HTTPDialFailureWindow control when a series of
-// upstream-dial failures triggers tunnel cleanup (F-9). A single failure no
-// longer tears the tunnel down — only sustained failures within the window do.
-var (
-	HTTPDialFailureThreshold = 3
-	HTTPDialFailureWindow    = 30 * time.Second
-)
-
 // NewWGAwareRoundTripper creates a WGAwareRoundTripper with a reusable transport.
 // The transport is created once and reused for all requests to avoid goroutine leaks.
-func NewWGAwareRoundTripper(device *wireguard.UserspaceDevice, target *url.URL, cleanup func(tunnelName string), proxyName string) *WGAwareRoundTripper {
+//
+// When pl is non-nil every connection is dialed to one of the pool's tunnel
+// endpoints (the request's own host only names the connection-reuse bucket).
+// A failed dial moves on to the next endpoint. Dial failures never remove the
+// tunnel: a backend that is briefly unreachable, for example while its pods
+// roll, used to get the tunnel evicted after three failures, which turned an
+// ordinary deploy into a tunnel crash loop. The server's janitor alone decides
+// that a client is gone.
+func NewWGAwareRoundTripper(device *wireguard.UserspaceDevice, target *url.URL, pl *pool.Pool, proxyName string) *WGAwareRoundTripper {
 	w := &WGAwareRoundTripper{
 		device:    device,
 		target:    target,
-		cleanup:   cleanup,
 		proxyName: proxyName,
 	}
 	if device != nil && strings.HasPrefix(target.Host, "10.1") {
-		failures := util.NewFailureTracker(HTTPDialFailureThreshold, HTTPDialFailureWindow)
-		w.transport = &http.Transport{
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				c, err := device.NetStack.Dial(network, addr)
-				if err == nil {
-					failures.Reset()
-					return c, nil
-				}
-				if cleanup != nil && failures.Record(time.Now()) {
-					log.Warn().Str("proxy", proxyName).Err(err).Msg("WGAwareRoundTripper: dial failure threshold reached, triggering cleanup")
-					go cleanup(proxyName)
-				} else {
-					log.Debug().Str("proxy", proxyName).Err(err).Msg("WGAwareRoundTripper: dial failed (under threshold)")
-				}
+		dialOne := func(ctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := device.NetStack.DialContext(ctx, network, addr)
+			if err != nil {
+				log.Debug().Str("proxy", proxyName).Str("endpoint", addr).Err(err).Msg("WGAwareRoundTripper: dial failed")
+			}
+			return c, err
+		}
+		dial := dialOne
+		if pl != nil {
+			dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
+				c, _, err := pl.Dial(ctx, func(ctx context.Context, addr string) (net.Conn, error) {
+					return dialOne(ctx, network, addr)
+				})
 				return c, err
-			},
+			}
+		}
+		w.transport = &http.Transport{
+			DialContext:         dial,
 			MaxIdleConns:        100,
 			MaxIdleConnsPerHost: 10,
 			IdleConnTimeout:     90 * time.Second,
@@ -755,7 +758,7 @@ func (p *VHostProxy) newMeteredReverseProxy(cfg RouteConfig) (*meter.MeteredHTTP
 			}
 		}
 	}
-	proxy.Transport = NewWGAwareRoundTripper(cfg.Device, cfg.Target, p.manager.Cleanup, cfg.ProxyName)
+	proxy.Transport = NewWGAwareRoundTripper(cfg.Device, cfg.Target, cfg.Pool, cfg.ProxyName)
 	meteredProxy := meter.MakeMeteredHTTPHandler(proxy)
 	route.Handler = meteredProxy
 

@@ -29,7 +29,7 @@ func (s *Server) MetricsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	proxies := s.Dataplane.GetProxyCounters()
-	tunnels := s.Store.GetAllPeers()
+	tunnels := s.TunnelPeers()
 
 	var b strings.Builder
 	for name, peer := range tunnels {
@@ -50,20 +50,30 @@ func (s *Server) MetricsHandler(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ListHandler(w http.ResponseWriter, r *http.Request) {
 
 	proxies := s.Dataplane.GetProxyCounters()
-	peers := s.Store.GetAllPeers()
+	peers := s.TunnelPeers()
+	endpoints := make(map[string]int)
+	for key, p := range s.Store.GetAllPeers() {
+		endpoints[tunnelOf(key, p)]++
+	}
 
 	type tunnelInfo struct {
 		Tx     uint64 `json:"tx"`
 		Rx     uint64 `json:"rx"`
 		SrcURL string `json:"src"`
 		DstURL string `json:"dst"`
+		// Replica and Endpoints describe tunnels served by --replica
+		// clients: how many replicas are connected right now.
+		Replica   bool `json:"replica,omitempty"`
+		Endpoints int  `json:"endpoints"`
 	}
 
 	response := make(map[string]tunnelInfo)
 	for name, peer := range peers {
 		info := tunnelInfo{
-			SrcURL: peer.ProxiedUpstream,
-			DstURL: peer.DstURL,
+			SrcURL:    peer.ProxiedUpstream,
+			DstURL:    peer.DstURL,
+			Replica:   peer.Replica,
+			Endpoints: endpoints[name],
 		}
 		if counters, ok := proxies[name]; ok {
 			info.Tx = counters.Tx

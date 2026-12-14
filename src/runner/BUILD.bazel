@@ -1,0 +1,28 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "runner",
+    srcs = [
+        "health.go",
+        "manager.go",
+        "register.go",
+        "runner.go",
+    ],
+    importpath = "github.com/aquaduct-dev/weft/src/runner",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//src/auth",
+        "//src/client",
+        "//src/proxy",
+        "//src/tunnel",
+        "//types",
+        "//wireguard",
+        "@com_github_rs_zerolog//log",
+    ],
+)
+
+go_test(
+    name = "runner_test",
+    srcs = ["manager_test.go"],
+    embed = [":runner"],
+)

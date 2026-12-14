@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aquaduct-dev/weft/src/internal/util"
+	"github.com/aquaduct-dev/weft/src/proxy/pool"
 	"github.com/aquaduct-dev/weft/src/proxy/vhost"
 	"github.com/aquaduct-dev/weft/wireguard"
 	"github.com/rs/zerolog/log"
@@ -26,8 +28,13 @@ var (
 
 // ProxyManager orchestrates the lifecycle of all active proxies (TCP, UDP, and VHost).
 type ProxyManager struct {
+	// mu guards proxies and pools.
+	mu sync.Mutex
 	// proxies maps tunnel names to their active Proxy implementation.
 	proxies map[string]Proxy
+	// pools maps tunnel names to the endpoints that serve them. A tunnel
+	// served by replicas has several; every other tunnel has one.
+	pools map[string]*pool.Pool
 	// bindIP constrains proxy listeners to a specific IP when set.
 	bindIP string
 	// VHostProxyManager manages shared HTTP/HTTPS listeners for virtual hosting.
@@ -40,6 +47,7 @@ type ProxyManager struct {
 func NewProxyManager() *ProxyManager {
 	return &ProxyManager{
 		proxies:           make(map[string]Proxy),
+		pools:             make(map[string]*pool.Pool),
 		VHostProxyManager: vhost.NewVHostProxyManager(),
 	}
 }
@@ -68,6 +76,8 @@ func (p *ProxyManager) GetProxyCounters() map[string]struct {
 		InstanceId string
 	})
 
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for name, pr := range p.proxies {
 		result[name] = struct {
 			Tx         uint64
@@ -79,34 +89,24 @@ func (p *ProxyManager) GetProxyCounters() map[string]struct {
 	return result
 }
 
-// TCPDialFailureThreshold and TCPDialFailureWindow control when a series of
-// upstream-dial failures triggers tunnel cleanup (F-9). A single failure no
-// longer tears the tunnel down — only sustained failures within the window do.
-var (
-	TCPDialFailureThreshold = 3
-	TCPDialFailureWindow    = 30 * time.Second
-)
-
-// ProxyTCP is a generic TCP proxy that forwards connections.
-func (p *TCPProxy) ProxyTCP(publicConn net.Conn, target string, device *wireguard.UserspaceDevice) {
-	log.Debug().Str("target", target).Msg("ProxyTCP: accepted public connection")
-	dialAddr, err := net.ResolveTCPAddr("tcp", target)
-	if err != nil {
-		log.Error().Err(err).Str("target", target).Msg("ProxyTCP: resolve target failed")
-		publicConn.Close()
-		return
-	}
-	targetConn, err := WGAwareTCPDial(dialAddr, device)
-	if err != nil {
-		log.Error().Err(err).Str("target", target).Msg("ProxyTCP: dial to target failed")
-		publicConn.Close()
-		if p.cleanup != nil && p.dialFailures.Record(time.Now()) {
-			log.Warn().Str("proxy", p.name).Msg("ProxyTCP: dial failure threshold reached, triggering cleanup")
-			go p.cleanup(p.name)
+// ProxyTCP forwards one public connection to a tunnel endpoint chosen by the
+// proxy's pool. A failed dial tries the next endpoint; when every endpoint
+// fails the public connection is closed. Dial failures never remove the
+// tunnel: the server's janitor does that when the client stops healthchecking.
+func (p *TCPProxy) ProxyTCP(publicConn net.Conn, device *wireguard.UserspaceDevice) {
+	log.Debug().Str("proxy", p.name).Msg("ProxyTCP: accepted public connection")
+	targetConn, _, err := p.pool.Dial(context.Background(), func(ctx context.Context, addr string) (net.Conn, error) {
+		if isWGAddr(addr) && device != nil {
+			return device.NetStack.DialContext(ctx, "tcp", addr)
 		}
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	})
+	if err != nil {
+		log.Error().Err(err).Str("proxy", p.name).Msg("ProxyTCP: dial to tunnel failed")
+		publicConn.Close()
 		return
 	}
-	p.dialFailures.Reset()
 
 	// copy target->public
 	go func() {
@@ -169,11 +169,15 @@ func (p *TCPProxy) StartProxy(srcURL *url.URL, dstURL *url.URL, device *wireguar
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
+				if p.closed.Load() {
+					log.Debug().Str("dst", dstURL.Host).Msg("TCPProxy: listener closed; accept loop exiting")
+					return
+				}
 				log.Error().Err(err).Str("dst", dstURL.Host).Msg("TCPProxy: accept error")
 				time.Sleep(250 * time.Millisecond)
 				continue
 			}
-			go p.ProxyTCP(conn, srcURL.Host, device)
+			go p.ProxyTCP(conn, device)
 		}
 	}()
 	return nil
@@ -181,11 +185,6 @@ func (p *TCPProxy) StartProxy(srcURL *url.URL, dstURL *url.URL, device *wireguar
 
 // StartProxy starts the UDP proxy listener and begins forwarding connections.
 func (p *UDPProxy) StartProxy(srcURL *url.URL, dstURL *url.URL, device *wireguard.UserspaceDevice, bindIp string) error {
-	srcAddr, err := net.ResolveUDPAddr("udp", srcURL.Host)
-	if err != nil {
-		return fmt.Errorf("resolve udp %s: %w", srcURL.Host, err)
-	}
-
 	l, err := WGAwareUDPListen(p.Addr, device)
 	if err != nil {
 		return fmt.Errorf("listen udp %s: %w", dstURL.Host, err)
@@ -193,7 +192,7 @@ func (p *UDPProxy) StartProxy(srcURL *url.URL, dstURL *url.URL, device *wireguar
 	p.Conn = l // Set the connection for the UDPProxy
 
 	log.Info().Str("src", srcURL.Host).Str("dst", dstURL.Host).Str("addr", l.LocalAddr().String()).Msg("UDPProxy: listening udp")
-	go p.acceptUDP(l, srcAddr, srcURL, dstURL, device)
+	go p.acceptUDP(l, srcURL, dstURL, device)
 	return nil
 }
 
@@ -202,7 +201,10 @@ func (p *UDPProxy) StartProxy(srcURL *url.URL, dstURL *url.URL, device *wireguar
 // accept loop and per-session response goroutines, causing fatal "concurrent
 // map writes" panics). A return-path goroutine is spawned exactly once per
 // session, on the first packet from a new source address.
-func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcAddr *net.UDPAddr, srcURL, dstURL *url.URL, device *wireguard.UserspaceDevice) {
+//
+// Each session is pinned to the tunnel endpoint its first packet was sent to,
+// picked from the proxy's pool.
+func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcURL, dstURL *url.URL, device *wireguard.UserspaceDevice) {
 	var smu sync.Mutex
 	sessions := make(map[string]WGAwareUDPConn)
 	buf := make([]byte, 65535)
@@ -217,10 +219,22 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcAddr *net.UDPAddr, srcURL, dst
 		smu.Lock()
 		tconn, ok := sessions[key]
 		if !ok {
-			dialed, derr := WGAwareUDPDial(srcAddr, device)
+			var dialed WGAwareUDPConn
+			srcAddr, derr := p.pool.Try(context.Background(), func(_ context.Context, addr string) error {
+				udpAddr, err := net.ResolveUDPAddr("udp", addr)
+				if err != nil {
+					return err
+				}
+				c, err := WGAwareUDPDial(udpAddr, device)
+				if err != nil {
+					return err
+				}
+				dialed = c
+				return nil
+			})
 			if derr != nil {
 				smu.Unlock()
-				log.Error().Err(derr).Str("src", srcURL.Host).Msg("UDPProxy: dial to upstream failed")
+				log.Error().Err(derr).Str("proxy", p.name).Msg("UDPProxy: dial to tunnel failed")
 				continue
 			}
 			sessions[key] = dialed
@@ -230,7 +244,7 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcAddr *net.UDPAddr, srcURL, dst
 			// Spawn the response-path goroutine exactly once per session.
 			// Use the parameter (tconn), never the outer-scope variable, so
 			// closing the right conn is guaranteed.
-			go func(pubAddr *net.UDPAddr, tconn WGAwareUDPConn) {
+			go func(pubAddr *net.UDPAddr, tconn WGAwareUDPConn, srcAddr string) {
 				defer func() {
 					tconn.Close()
 					smu.Lock()
@@ -245,18 +259,18 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcAddr *net.UDPAddr, srcURL, dst
 						return
 					}
 					if _, werr := l.WriteToUDP(respBuf[:rn], pubAddr); werr != nil {
-						log.Debug().Err(werr).Str("target", srcAddr.String()).Msg("UDPProxy: failed to write to public; closing session")
+						log.Debug().Err(werr).Str("target", srcAddr).Msg("UDPProxy: failed to write to public; closing session")
 						return
 					}
 					p.bytesTx.Add(uint64(rn))
 				}
-			}(publicAddr, tconn)
+			}(publicAddr, tconn, srcAddr)
 		} else {
 			smu.Unlock()
 		}
 
 		if _, err := tconn.Write(buf[:n]); err != nil {
-			log.Debug().Err(err).Str("target", srcAddr.String()).Msg("UDPProxy: target write error")
+			log.Debug().Err(err).Str("proxy", p.name).Msg("UDPProxy: target write error")
 			continue
 		}
 		p.bytesRx.Add(uint64(n))
@@ -264,10 +278,30 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcAddr *net.UDPAddr, srcURL, dst
 }
 
 func (p *ProxyManager) Close(proxyName string) {
-	if existingProxy, ok := p.proxies[proxyName]; ok {
+	p.mu.Lock()
+	existingProxy, ok := p.proxies[proxyName]
+	delete(p.proxies, proxyName)
+	delete(p.pools, proxyName)
+	p.mu.Unlock()
+	if ok {
 		existingProxy.Close()
-		delete(p.proxies, proxyName)
 	}
+}
+
+// Pool returns the endpoints serving the named proxy, or nil if there is no
+// such proxy. Callers add and remove endpoints on it as replicas come and go.
+func (p *ProxyManager) Pool(proxyName string) *pool.Pool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pools[proxyName]
+}
+
+// newPool creates the endpoint pool for a proxy, seeded with srcURL's host,
+// and records it. Caller holds p.mu.
+func (p *ProxyManager) newPool(proxyName string, srcURL *url.URL) *pool.Pool {
+	pl := pool.New(proxyName, srcURL.Host)
+	p.pools[proxyName] = pl
+	return pl
 }
 
 func parseMatchers(u *url.URL) map[string]string {
@@ -330,6 +364,18 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 		return nil, err
 	}
 
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	// A failed start must not leave a pool behind for a proxy that never ran.
+	started := false
+	defer func() {
+		if !started {
+			if _, ok := p.proxies[proxyName]; !ok {
+				delete(p.pools, proxyName)
+			}
+		}
+	}()
+
 	// Check that no other proxies exist with this name
 	if _, ok := p.proxies[proxyName]; ok {
 		return nil, fmt.Errorf("proxy %s: %w", proxyName, ErrProxyAlreadyExists)
@@ -345,11 +391,10 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			return nil, err
 		}
 		newProxy := &TCPProxy{
-			Addr:         addr,
-			name:         proxyName,
-			instanceId:   generateInstanceId(),
-			cleanup:      p.Cleanup,
-			dialFailures: util.NewFailureTracker(TCPDialFailureThreshold, TCPDialFailureWindow),
+			Addr:       addr,
+			name:       proxyName,
+			instanceId: generateInstanceId(),
+			pool:       p.newPool(proxyName, srcURL),
 		}
 		for name, existingProxy := range p.proxies {
 			if newProxy.Conflicts(existingProxy) {
@@ -361,6 +406,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			return nil, err
 		}
 		p.proxies[proxyName] = newProxy
+		started = true
 		return newProxy, nil
 	case "udp>udp":
 		util.RewriteHost(dstURL, bindIp)
@@ -368,7 +414,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 		if err != nil {
 			return nil, err
 		}
-		newProxy := &UDPProxy{Addr: addr, name: proxyName, instanceId: generateInstanceId()}
+		newProxy := &UDPProxy{Addr: addr, name: proxyName, instanceId: generateInstanceId(), pool: p.newPool(proxyName, srcURL)}
 		for name, existingProxy := range p.proxies {
 			if newProxy.Conflicts(existingProxy) {
 				return nil, fmt.Errorf("proxy %s conflicts with %s: %w", proxyName, name, ErrProxyConflict)
@@ -379,6 +425,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			return nil, err
 		}
 		p.proxies[proxyName] = newProxy
+		started = true
 		return newProxy, nil
 	case "tcp>http", "http>http":
 		dstPort, err := util.ParsePort(dstURL.Host, 80)
@@ -416,6 +463,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			Matchers:   matchers,
 			Modifiers:  modifiers,
 			Target:     srcURL,
+			Pool:       p.newPool(proxyName, srcURL),
 			Device:     device,
 		})
 		if err != nil {
@@ -424,6 +472,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 		newProxy.Closer = closer
 		newProxy.handler = handler
 		p.proxies[proxyName] = newProxy
+		started = true
 		return newProxy, nil
 	case "tcp>https", "http>https":
 		port, err := util.ParsePort(dstURL.Host, 443)
@@ -461,6 +510,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			Matchers:   matchers,
 			Modifiers:  modifiers,
 			Target:     srcURL,
+			Pool:       p.newPool(proxyName, srcURL),
 			Device:     device,
 			BindIP:     bindIp,
 			ProxyName:  proxyName,
@@ -476,6 +526,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			newProxy.Closer = closer
 			newProxy.handler = handler
 			p.proxies[proxyName] = newProxy
+			started = true
 			return newProxy, nil
 		} else {
 			log.Debug().Str("proxy", proxyName).Msg("Proxy: calling AddHostWithTLS")
@@ -488,6 +539,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			newProxy.Closer = closer
 			newProxy.handler = handler
 			p.proxies[proxyName] = newProxy
+			started = true
 			return newProxy, nil
 		}
 

@@ -149,12 +149,83 @@ func (d *TunnelDataplane) UpdateWireGuardConfig(peers map[string]Peer) error {
 	return nil
 }
 
-func (d *TunnelDataplane) StartProxy(req *types.ConnectRequest, peerIP netip.Addr) (int, error) {
-	tunnelProxyPortBigInt, err := rand.Int(rand.Reader, big.NewInt(10000))
+// randomTunnelProxyPort picks the port a client listens on inside its
+// WireGuard netstack (10000-19999).
+func randomTunnelProxyPort() (int, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(10000))
 	if err != nil {
 		return 0, err
 	}
-	tunnelProxyPort := int(tunnelProxyPortBigInt.Uint64()) + 10000
+	return int(n.Uint64()) + 10000, nil
+}
+
+// AddBackend adds a replica endpoint to the tunnel's running proxy.
+func (d *TunnelDataplane) AddBackend(name string, peerIP netip.Addr) (int, error) {
+	pl := d.proxyManager.Pool(name)
+	if pl == nil {
+		return 0, fmt.Errorf("tunnel %s has no running proxy", name)
+	}
+	port, err := randomTunnelProxyPort()
+	if err != nil {
+		return 0, err
+	}
+	pl.Add(net.JoinHostPort(peerIP.String(), strconv.Itoa(port)))
+	return port, nil
+}
+
+// RemoveBackend drops one endpoint from the tunnel's proxy.
+func (d *TunnelDataplane) RemoveBackend(name string, addr string) {
+	if pl := d.proxyManager.Pool(name); pl != nil {
+		pl.Remove(addr)
+	}
+}
+
+// SetBackendDown marks one endpoint of a tunnel's proxy down or up.
+func (d *TunnelDataplane) SetBackendDown(name string, addr string, down bool) {
+	if pl := d.proxyManager.Pool(name); pl != nil {
+		pl.SetDown(addr, down)
+	}
+}
+
+// PeerRxBytes reads every peer's received-byte counter from the device.
+func (d *TunnelDataplane) PeerRxBytes() (map[wgtypes.Key]int64, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.device == nil || d.device.Device == nil {
+		return nil, fmt.Errorf("device closed")
+	}
+	cfg, err := d.device.Device.IpcGet()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[wgtypes.Key]int64)
+	var cur *wgtypes.Key
+	for _, line := range strings.Split(cfg, "\n") {
+		if v, ok := strings.CutPrefix(line, "public_key="); ok {
+			raw, err := hex.DecodeString(strings.TrimSpace(v))
+			if err != nil || len(raw) != len(wgtypes.Key{}) {
+				cur = nil
+				continue
+			}
+			var k wgtypes.Key
+			copy(k[:], raw)
+			cur = &k
+			out[k] = 0
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "rx_bytes="); ok && cur != nil {
+			n, _ := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			out[*cur] = n
+		}
+	}
+	return out, nil
+}
+
+func (d *TunnelDataplane) StartProxy(req *types.ConnectRequest, peerIP netip.Addr) (int, error) {
+	tunnelProxyPort, err := randomTunnelProxyPort()
+	if err != nil {
+		return 0, err
+	}
 
 	var tunnelSource url.URL
 	if strings.Contains(req.RemoteModifiers, "redirect") {

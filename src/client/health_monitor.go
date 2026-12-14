@@ -23,6 +23,8 @@ type HealthMonitorConfig struct {
 	HealthURL string
 	// TunnelName is the name of the tunnel being monitored.
 	TunnelName string
+	// InstanceID names the replica being monitored; empty without --replica.
+	InstanceID string
 	// MaxRetries is the failure threshold for the sliding window exit condition.
 	MaxRetries int
 
@@ -127,7 +129,8 @@ func (h *HealthMonitor) Stop() {
 // doHealthcheck performs a single healthcheck and returns true if a fatal error occurred.
 func (h *HealthMonitor) doHealthcheck() bool {
 	healthReq := types.HealthcheckRequest{
-		Message: fmt.Sprintf("Healthcheck from tunnel %s at %s", h.cfg.TunnelName, time.Now().Format(time.RFC3339)),
+		Message:    fmt.Sprintf("Healthcheck from tunnel %s at %s", h.cfg.TunnelName, time.Now().Format(time.RFC3339)),
+		InstanceID: h.cfg.InstanceID,
 	}
 	reqBody, err := json.Marshal(healthReq)
 	if err != nil {
