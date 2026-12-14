@@ -173,3 +173,9 @@ sh_test(
     srcs = ["test_https_proxy_static_tls.sh"],
     deps = [":lib"],
 )
+
+sh_test(
+    name = "test_config_replicas",
+    srcs = ["test_config_replicas.sh"],
+    deps = [":lib"],
+)

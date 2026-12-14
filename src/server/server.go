@@ -42,6 +42,12 @@ type Server struct {
 	// closing indicates the server is shutting down and prevents new mutations.
 	closing bool
 
+	// tunnelMu serializes changes to tunnels and their endpoints (connect,
+	// shutdown, janitor and dataplane cleanup), so a tunnel's peers, proxy
+	// and endpoint pool always change together. Lock order: tunnelMu, then
+	// any dataplane lock.
+	tunnelMu sync.Mutex
+
 	// ConnectionSecret is the shared secret used for the login challenge and JWT signing.
 	ConnectionSecret string
 
@@ -198,19 +204,27 @@ func NewServer(port int, bindIP string, connectionSecret string, usageReportingU
 		usageReportingURL,
 		1*time.Minute,
 		s.Dataplane.GetProxyCounters,
-		s.Store.GetAllPeers,
+		s.TunnelPeers,
 		s.isShuttingDown,
 	)
 	s.UsageReporter.Start()
 
+	// The janitor works on endpoints: a replica that stops healthchecking is
+	// removed on its own while the others keep serving the route.
 	s.janitor = NewJanitor(
 		5*time.Second,
 		s.Store,
-		s.RemoveTunnel,
-		s.UsageReporter.ReportUsage,
+		s.RemoveEndpoint,
+		func(ctx context.Context, keys []string) {
+			s.UsageReporter.ReportUsage(ctx, tunnelNamesOf(keys))
+		},
 		s.isShuttingDown,
 	)
 	s.janitor.Start()
+
+	// Steer traffic away from replicas whose clients go silent. Like the
+	// janitor, it runs for the life of the server.
+	s.startLivenessWatcher(time.Second)
 
 	return s
 }

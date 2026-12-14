@@ -5,6 +5,7 @@ go_test(
     srcs = [
         "server_connectivity_test.go",
         "server_eviction_repro_test.go",
+        "server_replica_test.go",
         "server_tunnel_suite_test.go",
         "server_tunnel_test.go",
     ],
@@ -13,6 +14,8 @@ go_test(
         "//src/client",
         "//src/crypto",
         "//src/proxy",
+        "//src/proxy/pool",
+        "//src/runner",
         "//src/server",
         "//src/tunnel",
         "//types",

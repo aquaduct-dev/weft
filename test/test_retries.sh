@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # test/test_retries.sh
-# Purpose: Verify the --retries flag controls healthcheck failure threshold.
-# The tunnel should shut down after N consecutive healthcheck failures.
+# Purpose: Verify that a tunnel survives its server going away. After
+# --retries healthcheck failures the client drops its registration and keeps
+# trying to register again (it used to exit); once the server is back, with the
+# same secret, the tunnel registers again and carries traffic.
 
 # shellcheck disable=SC1091
 source "$(dirname "$0")/lib.sh"
@@ -15,7 +17,7 @@ SERVER_LOG="$LOGDIR/server.log"
 SECRET_FILE="$LOGDIR/secret"
 
 log "Starting weft server on port $SERVER_BIND_PORT..."
-"$WEFT_BIN" server --verbose --port "$SERVER_BIND_PORT" --secret-file "$SECRET_FILE" >"$SERVER_LOG" 2>&1 &
+"$WEFT_BIN" server --verbose --bind-ip 127.0.0.1 --port "$SERVER_BIND_PORT" --secret-file "$SECRET_FILE" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 pids+=($SERVER_PID)
 
@@ -66,50 +68,79 @@ kill $SERVER_PID
 # Remove from pids array so cleanup doesn't try to kill it again
 pids=("${pids[@]/$SERVER_PID}")
 
-# --- 4) Wait for tunnel to detect failures and shut down ---
-# New adaptive healthcheck behavior:
-# - After first failure: interval drops to 3s for fast retry
-# - With retries=3, exits after either:
-#   - 6 consecutive failures (retries*2)
-#   - 3 failures in 60s window
-# With server down immediately, consecutive failures trigger first.
-# Expect exit within ~30-45 seconds.
-log "Waiting for tunnel to shut down after healthcheck failures..."
-TIMEOUT=45
-INTERVAL=1
+# --- 4) The tunnel notices, drops its registration, and keeps retrying ---
+log "Waiting for the tunnel to give up its registration..."
+TIMEOUT=60
 ELAPSED=0
-while ps -p $TUNNEL_PID > /dev/null 2>&1; do
-    sleep $INTERVAL
-    ELAPSED=$((ELAPSED + INTERVAL))
+until grep -q "registering again" "$TUNNEL_LOG"; do
+    sleep 1
+    ELAPSED=$((ELAPSED + 1))
     if [ $ELAPSED -ge $TIMEOUT ]; then
-        log "FAIL: Tunnel did not shut down within ${TIMEOUT}s."
-        kill $TUNNEL_PID 2>/dev/null || true
+        log "FAIL: tunnel did not drop its registration within ${TIMEOUT}s."
         cat "$TUNNEL_LOG"
         exit 4
     fi
 done
-
-log "Tunnel shut down as expected."
-
-# --- 5) Verify log messages ---
-# Check for the new "Healthcheck failed" warning log
-if grep -q "Healthcheck failed" "$TUNNEL_LOG"; then
-    log "Found healthcheck failure log [OK]"
-else
+if ! grep -q "Healthcheck failed" "$TUNNEL_LOG"; then
     log "FAIL: Missing 'Healthcheck failed' in tunnel log."
     cat "$TUNNEL_LOG"
     exit 5
 fi
-
-# Check for the shutdown log (either consecutive or windowed failures)
-if grep -qE "(Too many consecutive healthcheck failures|Too many healthcheck failures in window)" "$TUNNEL_LOG"; then
-    log "Found shutdown log [OK]"
-else
-    log "FAIL: Missing shutdown message in tunnel log."
+sleep 3
+if ! ps -p $TUNNEL_PID > /dev/null; then
+    log "FAIL: tunnel exited instead of retrying."
     cat "$TUNNEL_LOG"
     exit 6
 fi
+log "Tunnel is still running and retrying [OK]"
 
-log "SUCCESS: --retries flag works correctly."
+# --- 5) Bring the server back with the same secret: the tunnel re-registers ---
+REGISTERED_BEFORE=$(grep -c "Assigned IP and proxy port" "$TUNNEL_LOG")
+log "Restarting server on port $SERVER_BIND_PORT..."
+"$WEFT_BIN" server --verbose --bind-ip 127.0.0.1 --port "$SERVER_BIND_PORT" --connection-secret "$CONN_SECRET" >"$LOGDIR/server2.log" 2>&1 &
+pids+=($!)
+wait_for_port "$SERVER_BIND_PORT"
+
+TIMEOUT=60
+ELAPSED=0
+while [ "$(grep -c "Assigned IP and proxy port" "$TUNNEL_LOG")" -le "$REGISTERED_BEFORE" ]; do
+    sleep 1
+    ELAPSED=$((ELAPSED + 1))
+    if [ $ELAPSED -ge $TIMEOUT ]; then
+        log "FAIL: tunnel did not register again within ${TIMEOUT}s."
+        cat "$TUNNEL_LOG"
+        exit 7
+    fi
+done
+log "Tunnel registered again [OK]"
+
+# --- 6) Traffic flows through the re-registered tunnel ---
+python3 -c "
+import socket
+s = socket.socket(); s.bind(('127.0.0.1', $LOCAL_PORT)); s.listen(1)
+c, _ = s.accept(); c.sendall(b'pong'); c.close()
+" &
+pids+=($!)
+sleep 0.5
+for i in $(seq 1 20); do
+    GOT=$(python3 -c "
+import socket
+s = socket.create_connection(('127.0.0.1', $REMOTE_PORT), timeout=3)
+print(s.recv(4).decode())
+" 2>/dev/null || true)
+    if [ "$GOT" = "pong" ]; then break; fi
+    sleep 1
+done
+if [ "$GOT" != "pong" ]; then
+    log "FAIL: no traffic through the re-registered tunnel (got '$GOT')."
+    cat "$TUNNEL_LOG"
+    exit 8
+fi
+if grep -q "accept error" "$TUNNEL_LOG"; then
+    log "FAIL: the old registration's accept loop kept running."
+    exit 9
+fi
+
+log "SUCCESS: the tunnel survived its server going away."
 RESULT=0
 exit $RESULT

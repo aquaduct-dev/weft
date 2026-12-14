@@ -11,6 +11,7 @@ go_library(
     deps = [
         "//src/internal/constants",
         "//src/internal/util",
+        "//src/proxy/pool",
         "//src/proxy/vhost",
         "//src/proxy/vhost/meter",
         "//wireguard",

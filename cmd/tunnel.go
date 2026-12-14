@@ -1,289 +1,178 @@
+/*
+tunnel.go implements `weft tunnel`: register tunnels from command-line URL
+pairs or from a --config file, and keep them registered (see src/runner).
+--replica lets several clients serve one route for redundancy.
+*/
 package cmd
 
 import (
-	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"sync"
-
-	"strconv"
-	"strings"
 	"syscall"
+	"time"
 
 	"github.com/aquaduct-dev/weft/src/auth"
-	"github.com/aquaduct-dev/weft/src/client"
-	"github.com/aquaduct-dev/weft/src/proxy"
-	"github.com/aquaduct-dev/weft/src/tunnel"
-	"github.com/aquaduct-dev/weft/wireguard"
-
-	"github.com/aquaduct-dev/weft/types"
+	"github.com/aquaduct-dev/weft/src/runner"
 	"github.com/rs/zerolog/log"
 	"github.com/spf13/cobra"
 )
 
 var tunnelCmd = &cobra.Command{
-	Use:   "tunnel [weft://connection-secret@server-ip] [local url] [remote url] ...",
+	Use:   "tunnel [weft://connection-secret@server-ip] [local url] [remote url] ... | tunnel --config tunnels.json",
 	Short: "Run the Weft tunnel",
-	Args:  cobra.MinimumNArgs(3),
-	Run: func(command *cobra.Command, args []string) {
-		// Validate arguments length
-		if (len(args)-1)%2 != 0 {
-			log.Fatal().Msg("Arguments must be: server src dst [src dst ...]")
-		}
+	Long: `Run one or more Weft tunnels.
 
-		// Add tunnel-name flag (can be empty; we compute default below)
-		tunnelNameFlag, _ := command.Flags().GetString("tunnel-name")
-		retriesFlag, _ := command.Flags().GetInt("retries")
+Given a server and local/remote URL pairs, registers those tunnels and keeps
+them registered: if the server forgets a tunnel (for example after it
+restarts) the client registers it again instead of exiting.
+
+With --config, runs every tunnel listed in a JSON file and follows the file as
+it changes, adding, removing and replacing tunnels without a restart. A tunnel
+that fails is retried on its own; it never stops the others.
+
+With --replica, several clients may serve the same route at once, for
+redundancy: the server spreads connections across them and fails over when one
+goes away. Every client of a tunnel must agree on --replica and on the route.`,
+	Args: func(cmd *cobra.Command, args []string) error {
+		if cfg, _ := cmd.Flags().GetString("config"); cfg != "" {
+			if len(args) != 0 {
+				return fmt.Errorf("--config takes no positional arguments")
+			}
+			return nil
+		}
+		if len(args) < 3 || (len(args)-1)%2 != 0 {
+			return fmt.Errorf("arguments must be: server src dst [src dst ...]")
+		}
+		return nil
+	},
+	Run: func(command *cobra.Command, args []string) {
 		// F-10: propagate the optional pinned fingerprint to the auth pkg
 		// before any login attempt so the /login TLS handshake uses it.
 		if fp, _ := command.Flags().GetString("server-fingerprint"); fp != "" {
 			auth.PinnedFingerprint = fp
 		}
+		instanceID, _ := command.Flags().GetString("instance-id")
+		if instanceID == "" {
+			instanceID = runner.NewInstanceID()
+		}
 
-		// 1. Parse server argument
-		weftURL, err := url.Parse(args[0])
-		if err != nil {
-			log.Fatal().Err(err).Msg("Invalid weft URL")
+		if cfgPath, _ := command.Flags().GetString("config"); cfgPath != "" {
+			runFromConfig(command, cfgPath, instanceID)
+			return
 		}
-		if weftURL.Port() == "" {
-			weftURL.Host = weftURL.Host + ":9092"
-		}
-		// Extract connection secret: prefer password (user:pass@host), fall back to username (user@host).
-		connectionSecret := weftURL.User.Username()
-		serverIP := weftURL.Host
+
+		tunnelNameFlag, _ := command.Flags().GetString("tunnel-name")
+		retriesFlag, _ := command.Flags().GetInt("retries")
+		replica, _ := command.Flags().GetBool("replica")
 
 		// Read TLS cert/key flags (test-only) and load them into memory if provided.
 		tlsCertPath, _ := command.Flags().GetString("tls-cert")
 		tlsKeyPath, _ := command.Flags().GetString("tls-key")
-		var tlsCertPEM []byte
-		var tlsKeyPEM []byte
+		var tlsCertPEM, tlsKeyPEM []byte
 		if tlsCertPath != "" || tlsKeyPath != "" {
 			if tlsCertPath == "" || tlsKeyPath == "" {
 				log.Fatal().Msg("both --tls-cert and --tls-key must be provided together")
 			}
-			certBytes, err := os.ReadFile(tlsCertPath)
-			if err != nil {
+			var err error
+			if tlsCertPEM, err = os.ReadFile(tlsCertPath); err != nil {
 				log.Fatal().Err(err).Msg("failed to read tls-cert file")
 			}
-			keyBytes, err := os.ReadFile(tlsKeyPath)
-			if err != nil {
+			if tlsKeyPEM, err = os.ReadFile(tlsKeyPath); err != nil {
 				log.Fatal().Err(err).Msg("failed to read tls-key file")
 			}
-			tlsCertPEM = certBytes
-			tlsKeyPEM = keyBytes
 		}
 
-		var cleanups []func()
-		var cleanupLock sync.Mutex
-
+		var runners []*runner.Runner
 		for i := 1; i < len(args); i += 2 {
-			localStr := args[i]
-			remoteStr := args[i+1]
+			localStr, remoteStr := args[i], args[i+1]
 
-			// Determine tunnel name
-			// If explicit flag provided AND only 1 tunnel (3 args total), use it.
-			// Else generate.
-			thisTunnelName := tunnelNameFlag
-			if len(args) > 3 {
+			// An explicit --tunnel-name applies only to a single tunnel;
+			// otherwise names are derived from the URLs.
+			name := tunnelNameFlag
+			if len(args) > 3 || name == "" {
 				if tunnelNameFlag != "" && i == 1 {
 					log.Warn().Msg("Ignoring --tunnel-name flag because multiple tunnels are being created")
 				}
 				h := sha256.Sum256([]byte(localStr + "|" + remoteStr))
-				thisTunnelName = hex.EncodeToString(h[:10])
-			} else if thisTunnelName == "" {
-				h := sha256.Sum256([]byte(localStr + "|" + remoteStr))
-				thisTunnelName = hex.EncodeToString(h[:10])
+				name = hex.EncodeToString(h[:10])
 			}
 
-			cleanup, err := startTunnel(serverIP, connectionSecret, localStr, remoteStr, thisTunnelName, retriesFlag, tlsCertPEM, tlsKeyPEM)
-			if err != nil {
+			r := runner.New(runner.Spec{
+				Name:       name,
+				Server:     args[0],
+				Local:      localStr,
+				Remote:     remoteStr,
+				Replica:    replica,
+				Retries:    retriesFlag,
+				TLSCertPEM: tlsCertPEM,
+				TLSKeyPEM:  tlsKeyPEM,
+			}, instanceID)
+			// The first registration must work, so a typo fails at once;
+			// after that the runner re-registers whenever it has to.
+			if err := r.Start(true); err != nil {
+				for _, started := range runners {
+					started.Stop()
+				}
 				log.Fatal().Err(err).Str("local", localStr).Str("remote", remoteStr).Msg("Failed to start tunnel")
 			}
-
-			cleanupLock.Lock()
-			cleanups = append(cleanups, cleanup)
-			cleanupLock.Unlock()
+			runners = append(runners, r)
 		}
 
-		// Wait for interrupt
-		c := make(chan os.Signal, 1)
-		signal.Notify(c, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
-		<-c
-
+		waitForSignal()
 		log.Info().Msg("Shutting down tunnels...")
-		cleanupLock.Lock()
-		defer cleanupLock.Unlock()
-		for _, f := range cleanups {
-			f()
+		var wg sync.WaitGroup
+		for _, r := range runners {
+			wg.Add(1)
+			go func(r *runner.Runner) {
+				defer wg.Done()
+				r.Stop()
+			}(r)
 		}
+		wg.Wait()
 		os.Exit(0)
 	},
 }
 
-func startTunnel(serverIP, connectionSecret, localStr, remoteStr, tunnelName string, retries int, tlsCertPEM, tlsKeyPEM []byte) (func(), error) {
-	localURL, err := url.Parse(localStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid local URL: %w", err)
-	}
+// runFromConfig runs the tunnels in a config file until SIGINT/SIGTERM.
+func runFromConfig(command *cobra.Command, cfgPath, instanceID string) {
+	interval, _ := command.Flags().GetDuration("config-poll")
+	healthAddr, _ := command.Flags().GetString("health-addr")
 
-	remoteURL, err := url.Parse(remoteStr)
-	if err != nil {
-		return nil, fmt.Errorf("invalid remote URL: %w", err)
-	}
-
-	remotePort := 0
-	switch strings.ToLower(remoteURL.Scheme) {
-	case "http":
-		remotePort = 80
-	case "https":
-		remotePort = 443
-	}
-	if remoteURL.Port() != "" {
-		remotePort, err = strconv.Atoi(remoteURL.Port())
-		if err != nil {
-			return nil, fmt.Errorf("invalid remote port: %w", err)
-		}
-	}
-
-	httpClient, err := auth.Login(serverIP, connectionSecret, tunnelName)
-	if err != nil {
-		return nil, fmt.Errorf("login failed: %w", err)
-	}
-
-	// Determine protocol and hostname to send to the control API.
-	proto := strings.ToLower(remoteURL.Scheme)
-	hostname := remoteURL.Hostname()
-	// If localURL doesn't have a hostname (e.g., "tcp://10.0.0.1:1234"), fall back to remoteURL.
-	if hostname == "" {
-		log.Warn().Str("url", remoteURL.String()).Msg("URL missing hostname, using default")
-	}
-
-	// Generate a new private key.
-	privateKey, err := wireguard.GeneratePrivateKey()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate private key: %w", err)
-	}
-
-	// Build the ConnectRequest that will be sent to the server.
-	connectReq := types.ConnectRequest{
-		ClientPublicKey: privateKey.PublicKey().String(),
-		RemotePort:      remotePort,
-		Protocol:        proto,
-		Hostname:        hostname,
-		RemotePath:      remoteURL.Path,
-		RemoteQuery:     remoteURL.RawQuery,
-		RemoteFragment:  remoteURL.Fragment,
-		RemoteModifiers: localURL.Fragment,
-		TunnelName:      tunnelName,
-		ProxiedUpstream: localURL.String(),
-	}
-	// If the user supplied TLS cert/key via flags (test only), include them in the
-	// connect request so the server will configure the vhost with the provided certs
-	// instead of attempting ACME issuance.
-	if len(tlsCertPEM) > 0 && len(tlsKeyPEM) > 0 {
-		connectReq.CertificatePEM = string(tlsCertPEM)
-		connectReq.PrivateKeyPEM = string(tlsKeyPEM)
-	}
-
-	reqBody, err := json.Marshal(connectReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal connect request: %w", err)
-	}
-
-	connectURL := fmt.Sprintf("https://%s/connect", serverIP)
-	log.Debug().Str("url", connectURL).Msg("Posting connect request")
-
-	httpReq, err := http.NewRequest(http.MethodPost, connectURL, bytes.NewBuffer(reqBody))
-	if err != nil {
-		return nil, fmt.Errorf("failed to create connect request: %w", err)
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-
-	resp, err := httpClient.Do(httpReq)
-	if err != nil {
-		return nil, fmt.Errorf("failed to connect to server: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
-		msg := string(bytes.TrimSpace(body))
-		if msg == "" {
-			return nil, fmt.Errorf("server returned empty error with status %d", resp.StatusCode)
-		}
-		return nil, fmt.Errorf("server error (status %d): %s", resp.StatusCode, msg)
-	}
-
-	var connectResp types.ConnectResponse
-	if err := json.NewDecoder(resp.Body).Decode(&connectResp); err != nil {
-		return nil, fmt.Errorf("failed to decode connect response: %w", err)
-	}
-	log.Info().Str("tunnel", tunnelName).Str("ip", connectResp.ClientAddress).Int("port", connectResp.TunnelProxyPort).Msg("Assigned IP and proxy port")
-
-	// Create tunnel
-	pm := proxy.NewProxyManager()
-
-	// Pass any already-loaded tlsCertPEM/tlsKeyPEM (read above) into the tunnel implementation
-	// so the remote proxy can present the provided certificate instead of using ACME.
-	device, err := tunnel.Tunnel(serverIP, localURL, hostname, &connectResp, privateKey, pm, tunnelName, tlsCertPEM, tlsKeyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create tunnel: %w", err)
-	}
-
-	// Start background healthchecks
-	healthURL := fmt.Sprintf("https://%s/healthcheck", serverIP)
-
-	// Create HealthMonitor for adaptive healthcheck with sliding window failure tracking
-	monitor := client.NewHealthMonitor(client.HealthMonitorConfig{
-		Client:     httpClient,
-		HealthURL:  healthURL,
-		TunnelName: tunnelName,
-		MaxRetries: retries,
-	})
-	go monitor.Start()
-
-	// Cleanup function
-	cleanup := func() {
-		log.Info().Str("tunnel", tunnelName).Msg("Stopping tunnel")
-		monitor.Stop()
-
-		// Notify server to shutdown this tunnel
-		shutdownURL := func() string {
-			if _, _, perr := net.SplitHostPort(serverIP); perr == nil {
-				return fmt.Sprintf("https://%s/shutdown", serverIP)
+	m := runner.NewManager(cfgPath, instanceID, interval)
+	if healthAddr != "" {
+		srv := &http.Server{Addr: healthAddr, Handler: runner.HealthHandler(m), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatal().Err(err).Str("addr", healthAddr).Msg("health server failed")
 			}
-			return fmt.Sprintf("https://%s/shutdown", net.JoinHostPort(serverIP, "9092"))
 		}()
-		req, _ := http.NewRequest(http.MethodPost, shutdownURL, nil)
-		resp, err := httpClient.Do(req)
-		if err != nil {
-			// Best effort: the server's janitor reaps the tunnel once
-			// healthchecks stop, so log and keep tearing down.
-			log.Warn().Err(err).Str("tunnel", tunnelName).Str("url", shutdownURL).Msg("Failed to notify server of tunnel shutdown")
-		} else if resp != nil {
-			if resp.StatusCode < 200 || resp.StatusCode > 299 {
-				log.Warn().Int("status", resp.StatusCode).Str("tunnel", tunnelName).Str("url", shutdownURL).Msg("Server rejected tunnel shutdown notification")
-			} else {
-				log.Debug().Int("status", resp.StatusCode).Str("tunnel", tunnelName).Msg("Server acknowledged tunnel shutdown")
-			}
-			io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
-		}
-
-		if device != nil && device.Device != nil {
-			device.Device.Close()
-		}
+		log.Info().Str("addr", healthAddr).Msg("Serving /healthz, /readyz and /status")
 	}
+	log.Info().Str("config", cfgPath).Str("instance", instanceID).Msg("Running tunnels from config")
 
-	return cleanup, nil
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.Run(ctx)
+	}()
+	waitForSignal()
+	log.Info().Msg("Shutting down tunnels...")
+	cancel()
+	<-done
+	os.Exit(0)
+}
+
+func waitForSignal() {
+	c := make(chan os.Signal, 1)
+	signal.Notify(c, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+	<-c
 }
 
 func init() {
@@ -299,5 +188,10 @@ func init() {
 	// the initial /login HTTPS handshake is pinned against this hash instead
 	// of skipping verification entirely.
 	tunnelCmd.Flags().String("server-fingerprint", "", "sha256 hex fingerprint of the server's TLS certificate; if set, the initial /login handshake is pinned against this value")
+	tunnelCmd.Flags().Bool("replica", false, "Allow several clients to serve this route at once, for redundancy. Every client of the tunnel must set it the same way and serve the same route")
+	tunnelCmd.Flags().String("instance-id", "", "Identify this replica to the server (default: host name plus a random suffix)")
+	tunnelCmd.Flags().String("config", "", "Run the tunnels listed in this JSON file and follow changes to it")
+	tunnelCmd.Flags().Duration("config-poll", 5*time.Second, "How often to re-read --config")
+	tunnelCmd.Flags().String("health-addr", "", "With --config, serve /healthz, /readyz and /status on this address (e.g. :8080)")
 	rootCmd.AddCommand(tunnelCmd)
 }

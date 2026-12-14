@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "pool",
+    srcs = ["pool.go"],
+    importpath = "github.com/aquaduct-dev/weft/src/proxy/pool",
+    visibility = ["//visibility:public"],
+    deps = ["@com_github_rs_zerolog//log"],
+)
+
+go_test(
+    name = "pool_test",
+    srcs = ["pool_test.go"],
+    embed = [":pool"],
+)

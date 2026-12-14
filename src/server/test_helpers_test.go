@@ -24,6 +24,14 @@ func (d *testDataplane) StartProxy(req *types.ConnectRequest, peerIP netip.Addr)
 	return 0, nil
 }
 func (d *testDataplane) CloseProxy(name string) {}
+func (d *testDataplane) AddBackend(name string, peerIP netip.Addr) (int, error) {
+	return 0, nil
+}
+func (d *testDataplane) RemoveBackend(name string, addr string)             {}
+func (d *testDataplane) SetBackendDown(name string, addr string, down bool) {}
+func (d *testDataplane) PeerRxBytes() (map[wgtypes.Key]int64, error) {
+	return nil, nil
+}
 func (d *testDataplane) GetProxyCounters() map[string]ProxyCounters {
 	return d.counters
 }

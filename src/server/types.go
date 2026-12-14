@@ -9,9 +9,20 @@ import (
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-// Peer represents a connected tunnel client, storing its WireGuard public key,
-// assigned internal IP, and routing information.
+// Peer represents one connected tunnel client (one endpoint of a tunnel),
+// storing its WireGuard public key, assigned internal IP, and routing
+// information. The store keys peers by endpoint key (see endpointKey): the
+// tunnel name for a client without --replica, "<name>@<instance>" for a
+// replica.
 type Peer struct {
+	// TunnelName is the tunnel this endpoint serves.
+	TunnelName string
+	// InstanceID identifies the replica; empty without --replica.
+	InstanceID string
+	// Replica records whether the tunnel accepts several endpoints.
+	Replica bool
+	// Spec fingerprints the route, so replicas can be checked to match.
+	Spec string
 	// PublicKey is the WireGuard public key of the client.
 	PublicKey wgtypes.Key
 	// IP is the internal IP address assigned to this client within the tunnel network.
@@ -66,6 +77,19 @@ type Dataplane interface {
 	StartProxy(req *types.ConnectRequest, peerIP netip.Addr) (int, error)
 	// CloseProxy terminates the proxy listener associated with the tunnel name.
 	CloseProxy(name string)
+	// AddBackend adds a replica endpoint at peerIP to the running proxy for
+	// the tunnel and returns the port the replica must listen on.
+	AddBackend(name string, peerIP netip.Addr) (int, error)
+	// RemoveBackend drops the endpoint addr ("ip:port") from the tunnel's
+	// proxy, leaving the proxy and its other endpoints running.
+	RemoveBackend(name string, addr string)
+	// SetBackendDown marks one endpoint of the tunnel's proxy down (its client
+	// has gone silent) or up again; see pool.SetDown.
+	SetBackendDown(name string, addr string, down bool)
+	// PeerRxBytes returns the bytes received so far from each WireGuard peer,
+	// keyed by public key. Clients send a keepalive every second, so a peer
+	// whose count stops growing has gone away.
+	PeerRxBytes() (map[wgtypes.Key]int64, error)
 	// GetProxyCounters returns current traffic statistics for all active proxies.
 	GetProxyCounters() map[string]ProxyCounters
 	// GetWgListenPort returns the port where the WireGuard device is listening.

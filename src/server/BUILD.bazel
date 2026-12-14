@@ -11,6 +11,7 @@ go_library(
         "handlers_tunnel.go",
         "handlers_version.go",
         "janitor.go",
+        "liveness.go",
         "middleware.go",
         "server.go",
         "store.go",
