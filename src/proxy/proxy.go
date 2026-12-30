@@ -196,17 +196,39 @@ func (p *UDPProxy) StartProxy(srcURL *url.URL, dstURL *url.URL, device *wireguar
 	return nil
 }
 
+// UDPSessionIdleTimeout bounds how long a UDPProxy session can stay open
+// without receiving any response packet from its backend tunnel endpoint.
+// Because a dead WireGuard/UDP backend black-holes writes without error,
+// timing out on backend silence guarantees stale sessions are evicted and
+// re-dialed to a healthy replica even before the control-plane janitor runs.
+// A variable so tests can shorten it.
+var UDPSessionIdleTimeout = 2 * time.Minute
+
 // acceptUDP runs the UDPProxy accept loop. It maintains a session-per-source-addr
-// map under a mutex (F-2: previously this map was mutated concurrently by the
+// map under p.smu (F-2: previously this map was mutated concurrently by the
 // accept loop and per-session response goroutines, causing fatal "concurrent
 // map writes" panics). A return-path goroutine is spawned exactly once per
 // session, on the first packet from a new source address.
 //
 // Each session is pinned to the tunnel endpoint its first packet was sent to,
-// picked from the proxy's pool.
+// picked from the proxy's pool, AND tracked in the pool so Pool.Remove or
+// Pool.SetDown immediately closes the session and lets the next packet fail
+// over to a live replica.
 func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcURL, dstURL *url.URL, device *wireguard.UserspaceDevice) {
-	var smu sync.Mutex
-	sessions := make(map[string]WGAwareUDPConn)
+	p.smu.Lock()
+	if p.sessions == nil {
+		p.sessions = make(map[string]*udpSession)
+	}
+	p.smu.Unlock()
+
+	removeSession := func(key string, sess *udpSession) {
+		p.smu.Lock()
+		if p.sessions[key] == sess {
+			delete(p.sessions, key)
+		}
+		p.smu.Unlock()
+	}
+
 	buf := make([]byte, 65535)
 	for {
 		n, publicAddr, err := l.ReadFromUDP(buf)
@@ -216,8 +238,8 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcURL, dstURL *url.URL, device *
 		}
 
 		key := publicAddr.String()
-		smu.Lock()
-		tconn, ok := sessions[key]
+		p.smu.Lock()
+		sess, ok := p.sessions[key]
 		if !ok {
 			var dialed WGAwareUDPConn
 			srcAddr, derr := p.pool.Try(context.Background(), func(_ context.Context, addr string) error {
@@ -233,27 +255,29 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcURL, dstURL *url.URL, device *
 				return nil
 			})
 			if derr != nil {
-				smu.Unlock()
+				p.smu.Unlock()
 				log.Error().Err(derr).Str("proxy", p.name).Msg("UDPProxy: dial to tunnel failed")
 				continue
 			}
-			sessions[key] = dialed
-			tconn = dialed
-			smu.Unlock()
+			tracked := p.pool.Track(srcAddr, dialed)
+			sess = &udpSession{conn: dialed, tracked: tracked}
+			p.sessions[key] = sess
+			p.smu.Unlock()
 
 			// Spawn the response-path goroutine exactly once per session.
-			// Use the parameter (tconn), never the outer-scope variable, so
-			// closing the right conn is guaranteed.
-			go func(pubAddr *net.UDPAddr, tconn WGAwareUDPConn, srcAddr string) {
+			// Use the parameter (sess), never the outer-scope variable, so
+			// closing and deleting the right session is guaranteed.
+			go func(pubAddr *net.UDPAddr, key string, sess *udpSession, srcAddr string) {
 				defer func() {
-					tconn.Close()
-					smu.Lock()
-					delete(sessions, pubAddr.String())
-					smu.Unlock()
+					_ = sess.tracked.Close()
+					removeSession(key, sess)
 				}()
 				respBuf := make([]byte, 65535)
 				for {
-					rn, _, rerr := tconn.ReadFromUDP(respBuf)
+					if UDPSessionIdleTimeout > 0 {
+						_ = sess.conn.SetReadDeadline(time.Now().Add(UDPSessionIdleTimeout))
+					}
+					rn, _, rerr := sess.conn.ReadFromUDP(respBuf)
 					if rerr != nil {
 						log.Debug().Err(rerr).Str("src", pubAddr.String()).Msg("UDPProxy: target read error; closing session")
 						return
@@ -264,13 +288,15 @@ func (p *UDPProxy) acceptUDP(l WGAwareUDPConn, srcURL, dstURL *url.URL, device *
 					}
 					p.bytesTx.Add(uint64(rn))
 				}
-			}(publicAddr, tconn, srcAddr)
+			}(publicAddr, key, sess, srcAddr)
 		} else {
-			smu.Unlock()
+			p.smu.Unlock()
 		}
 
-		if _, err := tconn.Write(buf[:n]); err != nil {
-			log.Debug().Err(err).Str("proxy", p.name).Msg("UDPProxy: target write error")
+		if _, err := sess.conn.Write(buf[:n]); err != nil {
+			log.Debug().Err(err).Str("proxy", p.name).Msg("UDPProxy: target write error; evicting session")
+			_ = sess.tracked.Close()
+			removeSession(key, sess)
 			continue
 		}
 		p.bytesRx.Add(uint64(n))

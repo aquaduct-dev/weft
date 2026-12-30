@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -45,7 +46,7 @@ type endpoint struct {
 	downUntil time.Time
 	// down is set by the server while the endpoint's WireGuard peer is silent.
 	down  bool
-	conns map[*trackedConn]struct{}
+	conns map[*trackedCloser]struct{}
 }
 
 // Pool is a concurrency-safe set of endpoint addresses ("ip:port").
@@ -82,7 +83,7 @@ func (p *Pool) Add(addr string) {
 	if p.find(addr) != nil {
 		return
 	}
-	p.endpoints = append(p.endpoints, &endpoint{addr: addr, conns: make(map[*trackedConn]struct{})})
+	p.endpoints = append(p.endpoints, &endpoint{addr: addr, conns: make(map[*trackedCloser]struct{})})
 	log.Info().Str("tunnel", p.name).Str("endpoint", addr).Int("endpoints", len(p.endpoints)).Msg("pool: endpoint added")
 }
 
@@ -98,7 +99,7 @@ func (p *Pool) Remove(addr string) {
 		}
 	}
 	remaining := len(p.endpoints)
-	var conns []*trackedConn
+	var conns []*trackedCloser
 	if removed != nil {
 		conns = takeConns(removed)
 	}
@@ -123,7 +124,7 @@ func (p *Pool) SetDown(addr string, down bool) {
 		return
 	}
 	e.down = down
-	var conns []*trackedConn
+	var conns []*trackedCloser
 	if down {
 		for _, o := range p.endpoints {
 			if o != e && !o.down {
@@ -138,18 +139,18 @@ func (p *Pool) SetDown(addr string, down bool) {
 }
 
 // takeConns empties an endpoint's connection set. Caller holds p.mu.
-func takeConns(e *endpoint) []*trackedConn {
-	conns := make([]*trackedConn, 0, len(e.conns))
+func takeConns(e *endpoint) []*trackedCloser {
+	conns := make([]*trackedCloser, 0, len(e.conns))
 	for c := range e.conns {
 		conns = append(conns, c)
 	}
-	e.conns = make(map[*trackedConn]struct{})
+	e.conns = make(map[*trackedCloser]struct{})
 	return conns
 }
 
-func closeAll(conns []*trackedConn) {
+func closeAll(conns []*trackedCloser) {
 	for _, c := range conns {
-		_ = c.Conn.Close()
+		_ = c.closer.Close()
 	}
 }
 
@@ -258,15 +259,15 @@ func (p *Pool) Dial(ctx context.Context, dial func(ctx context.Context, addr str
 	return p.track(addr, conn), addr, nil
 }
 
-// trackedConn removes itself from its endpoint's set when closed.
-type trackedConn struct {
-	net.Conn
-	pool *Pool
-	addr string
-	once sync.Once
+// trackedCloser removes itself from its endpoint's set when closed.
+type trackedCloser struct {
+	closer io.Closer
+	pool   *Pool
+	addr   string
+	once   sync.Once
 }
 
-func (c *trackedConn) Close() error {
+func (c *trackedCloser) Close() error {
 	c.once.Do(func() {
 		c.pool.mu.Lock()
 		if e := c.pool.find(c.addr); e != nil {
@@ -274,20 +275,37 @@ func (c *trackedConn) Close() error {
 		}
 		c.pool.mu.Unlock()
 	})
-	return c.Conn.Close()
+	return c.closer.Close()
 }
 
-func (p *Pool) track(addr string, conn net.Conn) net.Conn {
-	tc := &trackedConn{Conn: conn, pool: p, addr: addr}
+// Track registers an arbitrary io.Closer (such as a UDP session socket) against
+// addr so Remove and SetDown close it when the endpoint goes away. Calling
+// Close on the returned io.Closer unregisters and closes c. If addr is already
+// absent from the pool, c is closed immediately.
+func (p *Pool) Track(addr string, c io.Closer) io.Closer {
+	tc := &trackedCloser{closer: c, pool: p, addr: addr}
 	p.mu.Lock()
 	e := p.find(addr)
 	if e == nil {
 		// Removed while we were dialing: don't hand out a connection to it.
 		p.mu.Unlock()
-		_ = conn.Close()
-		return conn
+		_ = c.Close()
+		return c
 	}
 	e.conns[tc] = struct{}{}
 	p.mu.Unlock()
 	return tc
+}
+
+type trackedConn struct {
+	net.Conn
+	closer io.Closer
+}
+
+func (c *trackedConn) Close() error {
+	return c.closer.Close()
+}
+
+func (p *Pool) track(addr string, conn net.Conn) net.Conn {
+	return &trackedConn{Conn: conn, closer: p.Track(addr, conn)}
 }

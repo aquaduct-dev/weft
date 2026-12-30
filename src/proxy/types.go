@@ -5,7 +5,9 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/aquaduct-dev/weft/src/internal/constants"
 	"github.com/aquaduct-dev/weft/src/proxy/pool"
@@ -126,6 +128,11 @@ func (p *TCPProxy) Conflicts(other Proxy) bool {
 	}
 }
 
+type udpSession struct {
+	conn    WGAwareUDPConn
+	tracked io.Closer
+}
+
 // UDPProxy implements a transparent UDP layer-4 proxy.
 type UDPProxy struct {
 	name string
@@ -138,11 +145,24 @@ type UDPProxy struct {
 	instanceId string
 	// pool holds the tunnel endpoints new sessions are dialed to.
 	pool *pool.Pool
+
+	smu      sync.Mutex
+	sessions map[string]*udpSession
 }
 
-// Close closes the UDPProxy connection.
+// Close closes the UDPProxy listener and every active UDP session.
 func (p *UDPProxy) Close() error {
 	log.Info().Str("proxy", p.name).Msg("UDPProxy: closing")
+	p.smu.Lock()
+	active := make([]*udpSession, 0, len(p.sessions))
+	for k, s := range p.sessions {
+		active = append(active, s)
+		delete(p.sessions, k)
+	}
+	p.smu.Unlock()
+	for _, s := range active {
+		_ = s.tracked.Close()
+	}
 	return p.Conn.Close()
 }
 
@@ -330,6 +350,16 @@ func (w *WGAwareUDPConn) WriteToUDP(b []byte, addr *net.UDPAddr) (int, error) {
 		return w.netConn.WriteToUDP(b, addr)
 	}
 	return w.goNetConn.WriteTo(b, addr)
+}
+
+func (w *WGAwareUDPConn) SetReadDeadline(t time.Time) error {
+	if w.netConn != nil {
+		return w.netConn.SetReadDeadline(t)
+	}
+	if w.goNetConn != nil {
+		return w.goNetConn.SetReadDeadline(t)
+	}
+	return nil
 }
 
 func (w WGAwareUDPConn) Close() error {

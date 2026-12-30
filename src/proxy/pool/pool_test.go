@@ -158,3 +158,33 @@ func TestSetDownClosesConnsOnlyWhenAnotherEndpointIsUp(t *testing.T) {
 		t.Fatal("an endpoint marked up again must be dialed")
 	}
 }
+
+func TestTrackClosesOnRemoveSetDownAndUnknownEndpoint(t *testing.T) {
+	p := New("udp", "a:1", "b:1")
+	closedA := 0
+	closedB := 0
+	cA := p.Track("a:1", closeConn{closed: &closedA})
+	cB := p.Track("b:1", closeConn{closed: &closedB})
+
+	// SetDown closes tracked closers when another endpoint is up.
+	p.SetDown("a:1", true)
+	if closedA != 1 || closedB != 0 {
+		t.Fatalf("after SetDown(a:1, true): closedA=%d closedB=%d, want 1, 0", closedA, closedB)
+	}
+	// Unregistering after SetDown is safe.
+	_ = cA.Close()
+
+	// Remove closes tracked closers even when it is the last endpoint.
+	p.Remove("b:1")
+	if closedB != 1 {
+		t.Fatalf("after Remove(b:1): closedB=%d, want 1", closedB)
+	}
+	_ = cB.Close()
+
+	// Tracking against a missing endpoint closes immediately.
+	closedMissing := 0
+	p.Track("missing:1", closeConn{closed: &closedMissing})
+	if closedMissing != 1 {
+		t.Fatalf("Track on missing endpoint: closed=%d, want 1", closedMissing)
+	}
+}

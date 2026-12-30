@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"github.com/aquaduct-dev/weft/src/proxy/pool"
 	"strings"
 	"sync"
 	"time"
@@ -558,5 +559,142 @@ var _ = Describe("WGAwareUDPConn", func() {
 		Expect(rerr).To(HaveOccurred())
 		Expect(addr).To(BeNil())
 		Expect(n).To(Equal(0))
+	})
+})
+
+var _ = Describe("UDPProxy pool failover and idle timeout", func() {
+	startUDPEcho := func(tag string) (*net.UDPConn, string) {
+		c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		Expect(err).NotTo(HaveOccurred())
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				n, raddr, rerr := c.ReadFromUDP(buf)
+				if rerr != nil {
+					return
+				}
+				_, _ = c.WriteToUDP([]byte(tag+":"+string(buf[:n])), raddr)
+			}
+		}()
+		return c, c.LocalAddr().String()
+	}
+
+	It("fails over a fixed-source-port UDP client immediately when its backend is removed or marked down", func() {
+		b1, addr1 := startUDPEcho("b1")
+		defer b1.Close()
+		b2, addr2 := startUDPEcho("b2")
+		defer b2.Close()
+
+		pl := pool.New("iron-wg", addr1, addr2)
+		u := &UDPProxy{
+			name: "iron-wg",
+			Addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+			pool: pl,
+		}
+		srcU, _ := url.Parse("udp://" + addr1)
+		dstU, _ := url.Parse("udp://127.0.0.1:0")
+		Expect(u.StartProxy(srcU, dstU, nil, "127.0.0.1")).To(Succeed())
+		defer u.Close()
+
+		client, err := net.DialUDP("udp4", nil, u.ListenAddr().(*net.UDPAddr))
+		Expect(err).NotTo(HaveOccurred())
+		defer client.Close()
+
+		sendRecv := func(msg string) string {
+			_, err := client.Write([]byte(msg))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(client.SetReadDeadline(time.Now().Add(2 * time.Second))).To(Succeed())
+			buf := make([]byte, 256)
+			n, err := client.Read(buf)
+			Expect(err).NotTo(HaveOccurred())
+			return string(buf[:n])
+		}
+
+		// First packet pins session to b1.
+		Expect(sendRecv("ping1")).To(Equal("b1:ping1"))
+
+		// Simulate replica OOMKill: mark b1 down (and stop b1). Same client source port
+		// must fail over to b2 on the next packet instead of black-holing into b1 forever.
+		b1.Close()
+		pl.SetDown(addr1, true)
+		Eventually(func() string {
+			_, _ = client.Write([]byte("ping2"))
+			_ = client.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+			buf := make([]byte, 256)
+			n, rerr := client.Read(buf)
+			if rerr != nil {
+				return ""
+			}
+			return string(buf[:n])
+		}, 2*time.Second, 50*time.Millisecond).Should(Equal("b2:ping2"))
+
+		// Now start b3, add it, and remove b2: same client source port fails over to b3.
+		b3, addr3 := startUDPEcho("b3")
+		defer b3.Close()
+		pl.Add(addr3)
+		b2.Close()
+		pl.Remove(addr2)
+		Eventually(func() string {
+			_, _ = client.Write([]byte("ping3"))
+			_ = client.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+			buf := make([]byte, 256)
+			n, rerr := client.Read(buf)
+			if rerr != nil {
+				return ""
+			}
+			return string(buf[:n])
+		}, 2*time.Second, 50*time.Millisecond).Should(Equal("b3:ping3"))
+	})
+
+	It("evicts silent black-hole UDP sessions after UDPSessionIdleTimeout so clients fail over", func() {
+		oldTimeout := UDPSessionIdleTimeout
+		UDPSessionIdleTimeout = 150 * time.Millisecond
+		defer func() { UDPSessionIdleTimeout = oldTimeout }()
+
+		// blackhole reads packets and never replies, simulating a dead WireGuard peer.
+		blackhole, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+		Expect(err).NotTo(HaveOccurred())
+		defer blackhole.Close()
+		go func() {
+			buf := make([]byte, 2048)
+			for {
+				if _, _, rerr := blackhole.ReadFromUDP(buf); rerr != nil {
+					return
+				}
+			}
+		}()
+
+		healthy, healthyAddr := startUDPEcho("ok")
+		defer healthy.Close()
+
+		pl := pool.New("iron-wg-bh", blackhole.LocalAddr().String(), healthyAddr)
+		u := &UDPProxy{
+			name: "iron-wg-bh",
+			Addr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0},
+			pool: pl,
+		}
+		srcU, _ := url.Parse("udp://" + blackhole.LocalAddr().String())
+		dstU, _ := url.Parse("udp://127.0.0.1:0")
+		Expect(u.StartProxy(srcU, dstU, nil, "127.0.0.1")).To(Succeed())
+		defer u.Close()
+
+		client, err := net.DialUDP("udp4", nil, u.ListenAddr().(*net.UDPAddr))
+		Expect(err).NotTo(HaveOccurred())
+		defer client.Close()
+
+		// First packet hits blackhole; wait for idle timeout to evict the session, then
+		// the next packet round-robins to healthy.
+		_, err = client.Write([]byte("first"))
+		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() string {
+			_, _ = client.Write([]byte("retry"))
+			_ = client.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+			buf := make([]byte, 256)
+			n, rerr := client.Read(buf)
+			if rerr != nil {
+				return ""
+			}
+			return string(buf[:n])
+		}, 2*time.Second, 50*time.Millisecond).Should(Equal("ok:retry"))
 	})
 })
