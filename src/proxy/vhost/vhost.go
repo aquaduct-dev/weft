@@ -282,6 +282,7 @@ type VHostProxyManager struct {
 	acmeManager    *autocert.Manager
 	acmeHosts      map[string]bool
 	acmePort       int
+	httpsPort      int
 	acmeEmail      string
 	certsCachePath string
 	Cleanup        func(tunnelName string)
@@ -298,6 +299,7 @@ func NewVHostProxyManager() *VHostProxyManager {
 		proxies:   make(map[int]*VHostProxy),
 		acmeHosts: make(map[string]bool),
 		acmePort:  80,
+		httpsPort: 443,
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -315,7 +317,7 @@ func NewVHostProxyManager() *VHostProxyManager {
 			// AddACMEHost concurrently with TLS handshakes/HTTP-01
 			// challenges that invoke this policy.
 			m.mu.Lock()
-			ok := m.acmeHosts[host]
+			ok := m.acmeHosts[strings.ToLower(host)]
 			m.mu.Unlock()
 			if !ok {
 				return fmt.Errorf("acme: host %s not configured for acme", host)
@@ -344,6 +346,18 @@ func (v *VHostProxyManager) SetACMEPort(port int) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	v.acmePort = port
+}
+
+func (v *VHostProxyManager) SetHTTPSPort(port int) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.httpsPort = port
+}
+
+func (v *VHostProxyManager) HTTPSPort() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.httpsPort
 }
 
 func (v *VHostProxyManager) SetCertsCachePath(path string) {
@@ -472,6 +486,7 @@ func firstLeafCertificate(pemBytes []byte) *x509.Certificate {
 }
 
 func (v *VHostProxyManager) AddACMEHost(host string, bindIp string) (io.Closer, error) {
+	host = strings.ToLower(host)
 	// Bind on the configured ACME port (defaults to 80, overridable via
 	// SetACMEPort for tests). ServeHTTP routes /.well-known/acme-challenge/
 	// through autocert iff the proxy's port matches manager.acmePort, so
@@ -540,23 +555,24 @@ func (v VHostCloser) Close() error {
 		return routes
 	}
 
+	host := strings.ToLower(v.Host)
 	if !v.Tls {
-		if routes, ok := v.VHostProxy.routes[v.Host]; ok {
+		if routes, ok := v.VHostProxy.routes[host]; ok {
 			newRoutes := removeRoute(routes, v.Route)
 			if len(newRoutes) == 0 {
-				delete(v.VHostProxy.routes, v.Host)
+				delete(v.VHostProxy.routes, host)
 			} else {
-				v.VHostProxy.routes[v.Host] = newRoutes
+				v.VHostProxy.routes[host] = newRoutes
 			}
 		}
 	} else {
-		if routes, ok := v.VHostProxy.tlsRoutes[v.Host]; ok {
+		if routes, ok := v.VHostProxy.tlsRoutes[host]; ok {
 			newRoutes := removeRoute(routes, v.Route)
 			if len(newRoutes) == 0 {
-				delete(v.VHostProxy.tlsRoutes, v.Host)
-				delete(v.VHostProxy.tlsConfigs, v.Host)
+				delete(v.VHostProxy.tlsRoutes, host)
+				delete(v.VHostProxy.tlsConfigs, host)
 			} else {
-				v.VHostProxy.tlsRoutes[v.Host] = newRoutes
+				v.VHostProxy.tlsRoutes[host] = newRoutes
 			}
 		}
 	}
@@ -770,16 +786,17 @@ func (p *VHostProxy) AddHost(cfg RouteConfig) (VHostCloser, *meter.MeteredHTTPHa
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	host := strings.ToLower(cfg.Host)
 	meteredProxy, route := p.newMeteredReverseProxy(cfg)
 
-	p.routes[cfg.Host] = append(p.routes[cfg.Host], route)
+	p.routes[host] = append(p.routes[host], route)
 	p.device = cfg.Device
 
 	if err := p.Start(); err != nil {
 		return VHostCloser{}, meteredProxy, err
 	}
-	log.Info().Str("host", cfg.Host).Int("port", p.port).Str("target", cfg.Target.String()).Msg("HTTP proxy configured")
-	return VHostCloser{VHostProxy: p, Host: cfg.Host, Tls: false, Route: route}, meteredProxy, nil
+	log.Info().Str("host", host).Int("port", p.port).Str("target", cfg.Target.String()).Msg("HTTP proxy configured")
+	return VHostCloser{VHostProxy: p, Host: host, Tls: false, Route: route}, meteredProxy, nil
 }
 
 // AddHostWithTLS registers a host reverse proxy and an HTTPS handler that
@@ -788,6 +805,7 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	host := strings.ToLower(cfg.Host)
 	meteredProxy, route := p.newMeteredReverseProxy(cfg)
 
 	cert, err := tls.X509KeyPair([]byte(cfg.CertPEM), []byte(cfg.KeyPEM))
@@ -798,7 +816,7 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 		Certificates: []tls.Certificate{cert},
 	}
 
-	p.tlsRoutes[cfg.Host] = append(p.tlsRoutes[cfg.Host], route)
+	p.tlsRoutes[host] = append(p.tlsRoutes[host], route)
 
 	// lazily create tlsConfigs map if needed
 	if p.tlsConfigs == nil {
@@ -806,15 +824,15 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 	}
 
 	// Register TLS config for the provided host key.
-	p.tlsConfigs[cfg.Host] = tlsConfig
+	p.tlsConfigs[host] = tlsConfig
 
 	p.device = cfg.Device
 
 	if err = p.Start(); err != nil {
 		return VHostCloser{}, meteredProxy, err
 	}
-	log.Info().Str("host", cfg.Host).Int("port", p.port).Str("target", cfg.Target.String()).Msg("HTTPS proxy configured")
-	return VHostCloser{VHostProxy: p, Host: cfg.Host, Tls: true, Route: route}, meteredProxy, nil
+	log.Info().Str("host", host).Int("port", p.port).Str("target", cfg.Target.String()).Msg("HTTPS proxy configured")
+	return VHostCloser{VHostProxy: p, Host: host, Tls: true, Route: route}, meteredProxy, nil
 }
 
 // AddHostWithACME registers an HTTP reverse proxy and enables ACME for the given host.
@@ -829,6 +847,7 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 // will answer challenges on); probe failure tears the listener back down via
 // the deferred Close.
 func (p *VHostProxy) AddHostWithACME(cfg RouteConfig) (VHostCloser, *meter.MeteredHTTPHandler, error) {
+	cfg.Host = strings.ToLower(cfg.Host)
 
 	// Bind the ACME challenge listener up front. The deferred Close runs on
 	// every return path: on probe failure it collapses the proxy (no other
@@ -916,12 +935,12 @@ func (p *VHostProxy) AddHostWithACME(cfg RouteConfig) (VHostCloser, *meter.Meter
 }
 
 func (p *VHostProxy) ServeHTTP(w *meter.MeteredResponseWriter, r *meter.MeteredRequest) {
-	// r.Host may contain :port (and bracketed IPv6); SplitHostPort handles both.
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+	host := normalizeHost(r.Host)
+	acmePort := 0
+	if p.manager != nil {
+		acmePort = p.manager.ACMEPort()
 	}
-	if p.port == p.manager.acmePort && p.manager.acmeManager != nil && strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
+	if p.manager != nil && p.port == acmePort && p.manager.acmeManager != nil && strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
 		// A host with its own plain-HTTP route that weft doesn't issue for
 		// may be running its own ACME client; serveChallenge hands those
 		// requests back to the route when no weft node has the token.
@@ -937,6 +956,7 @@ func (p *VHostProxy) ServeHTTP(w *meter.MeteredResponseWriter, r *meter.MeteredR
 	p.mu.RLock()
 	routes := p.routes[host]
 	tlsRoutes := p.tlsRoutes[host]
+	hasTLS := len(p.tlsRoutes) > 0
 	h3up := p.h3 != nil
 	p.mu.RUnlock()
 
@@ -960,6 +980,18 @@ func (p *VHostProxy) ServeHTTP(w *meter.MeteredResponseWriter, r *meter.MeteredR
 		route.Handler.ServeHTTP(w, r)
 		return
 	}
+
+	// When no explicit HTTP route is registered for this host on the HTTP port,
+	// redirect to HTTPS if an active HTTPS route is registered for it.
+	if p.manager != nil && !hasTLS && p.port == acmePort && len(routes) == 0 {
+		if canonicalHost, httpsPort, ok := p.manager.lookupHTTPSHost(host); ok {
+			if target, ok := buildHTTPSRedirectURL(canonicalHost, httpsPort, r.Request); ok {
+				http.Redirect(w, r.Request, target, http.StatusPermanentRedirect)
+				return
+			}
+		}
+	}
+
 	// Unmatched host — fall through to the default 404 handler.
 	p.defaultHandler.ServeHTTP(w, r)
 }
@@ -1008,10 +1040,7 @@ func (p *VHostProxy) hasTLS() bool {
 // metering — QUIC has no per-connection countingConn for the conn-level meter to
 // hook (see MeteredHTTPHandler.ServeHTTPMetered).
 func (p *VHostProxy) serveH3(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
+	host := normalizeHost(r.Host)
 
 	p.mu.RLock()
 	routes := p.routes[host]
@@ -1122,9 +1151,10 @@ func (p *VHostProxy) Start() error {
 				// can race with AddACMEHost / AddHostWithTLS / AddHostWithACME
 				// which mutate p.tlsConfigs and manager.acmeHosts (F-6).
 				// Snapshot under the appropriate locks before deciding.
+				serverName := strings.ToLower(hello.ServerName)
 				if p.manager.acmeManager != nil {
 					p.manager.mu.Lock()
-					isAcmeHost := p.manager.acmeHosts[hello.ServerName]
+					isAcmeHost := p.manager.acmeHosts[serverName]
 					p.manager.mu.Unlock()
 					if isAcmeHost {
 						return acme.AcquireCertificate(p.manager.acmeManager, hello)
@@ -1136,7 +1166,7 @@ func (p *VHostProxy) Start() error {
 					}
 				}
 				p.mu.RLock()
-				cfg, ok := p.tlsConfigs[hello.ServerName]
+				cfg, ok := p.tlsConfigs[serverName]
 				cfgKeys := keys(p.tlsConfigs)
 				p.mu.RUnlock()
 				if ok {
@@ -1224,7 +1254,7 @@ func (p *VHostProxy) Start() error {
 func (p *VHostProxy) GetTLSHandler(host string) *meter.MeteredHTTPHandler {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	routes, ok := p.tlsRoutes[host]
+	routes, ok := p.tlsRoutes[strings.ToLower(host)]
 	if !ok || len(routes) == 0 {
 		return nil
 	}
@@ -1235,7 +1265,7 @@ func (p *VHostProxy) GetTLSHandler(host string) *meter.MeteredHTTPHandler {
 func (p *VHostProxy) GetTLSConfig(host string) *tls.Config {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	return p.tlsConfigs[host]
+	return p.tlsConfigs[strings.ToLower(host)]
 }
 
 // Test seams. Replaced by tests; production uses acme.LookupIPFresh and the real prober.

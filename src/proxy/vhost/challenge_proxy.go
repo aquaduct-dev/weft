@@ -11,6 +11,7 @@ package vhost
 import (
 	"bytes"
 	"net/http"
+	"strings"
 
 	"github.com/aquaduct-dev/weft/src/acme"
 	"github.com/rs/zerolog/log"
@@ -128,5 +129,5 @@ func stripNoProxyParam(r *http.Request) {
 func (m *VHostProxyManager) isACMEHost(host string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.acmeHosts[host]
+	return m.acmeHosts[strings.ToLower(host)]
 }
