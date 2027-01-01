@@ -267,6 +267,9 @@ func (d *TunnelDataplane) StartProxy(req *types.ConnectRequest, peerIP netip.Add
 	case "https":
 		tunnelSource.Scheme = "http"
 		tunnelEnd.Scheme = "https"
+	case "tls":
+		tunnelSource.Scheme = "tcp"
+		tunnelEnd.Scheme = "tls"
 	default:
 		return 0, fmt.Errorf("unknown protocol: %s", req.Protocol)
 	}

@@ -92,7 +92,7 @@ func register(spec Spec, instanceID string, onFailure func(reason string)) (*reg
 	switch strings.ToLower(remoteURL.Scheme) {
 	case "http":
 		remotePort = 80
-	case "https":
+	case "https", "tls":
 		remotePort = 443
 	}
 	if remoteURL.Port() != "" {

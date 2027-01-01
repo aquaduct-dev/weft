@@ -246,6 +246,8 @@ type VHostProxy struct {
 	tlsRoutes map[string][]*Route
 	// tlsConfigs holds tls.Config per hostname for mounting listeners.
 	tlsConfigs map[string]*tls.Config
+	// passthroughRoutes holds raw SNI TLS passthrough routes per lowercase hostname.
+	passthroughRoutes map[string]*PassthroughRoute
 
 	// enableHTTP2 controls whether this proxy's TLS listener serves HTTP/2
 	// (ALPN h2). It is ON by default (see http2Enabled) and can be forced off
@@ -536,10 +538,12 @@ func (v *VHostProxyManager) Proxy(bindIp string, port int) *VHostProxy {
 }
 
 type VHostCloser struct {
-	VHostProxy *VHostProxy
-	Host       string
-	Tls        bool
-	Route      *Route
+	VHostProxy       *VHostProxy
+	Host             string
+	Tls              bool
+	Passthrough      bool
+	Route            *Route
+	PassthroughRoute *PassthroughRoute
 }
 
 func (v VHostCloser) Close() error {
@@ -556,7 +560,11 @@ func (v VHostCloser) Close() error {
 	}
 
 	host := strings.ToLower(v.Host)
-	if !v.Tls {
+	if v.Passthrough {
+		if existing, ok := v.VHostProxy.passthroughRoutes[host]; ok && (v.PassthroughRoute == nil || existing == v.PassthroughRoute) {
+			delete(v.VHostProxy.passthroughRoutes, host)
+		}
+	} else if !v.Tls {
 		if routes, ok := v.VHostProxy.routes[host]; ok {
 			newRoutes := removeRoute(routes, v.Route)
 			if len(newRoutes) == 0 {
@@ -577,7 +585,7 @@ func (v VHostCloser) Close() error {
 		}
 	}
 
-	if v.VHostProxy.s != nil && !v.VHostProxy.keepOpen && len(v.VHostProxy.routes) == 0 && len(v.VHostProxy.tlsRoutes) == 0 {
+	if v.VHostProxy.s != nil && !v.VHostProxy.keepOpen && len(v.VHostProxy.routes) == 0 && len(v.VHostProxy.tlsRoutes) == 0 && len(v.VHostProxy.passthroughRoutes) == 0 {
 		log.Info().Bool("has_tls", v.VHostProxy.hasTLS()).Int("port", v.VHostProxy.port).Msg("Closing VHost (no proxies)")
 		v.VHostProxy.s.Close()
 		// Tear down the HTTP/3 server + its UDP socket alongside the TCP server.
@@ -607,9 +615,10 @@ func NewVHostProxy(key VHostKey, manager *VHostProxyManager) *VHostProxy {
 		defaultHandler: meter.MeteredHandlerFunc(func(w *meter.MeteredResponseWriter, r *meter.MeteredRequest) {
 			http.NotFound(w, r.Request)
 		}),
-		tlsRoutes:   make(map[string][]*Route),
-		tlsConfigs:  make(map[string]*tls.Config),
-		enableHTTP2: http2Enabled(),
+		tlsRoutes:         make(map[string][]*Route),
+		tlsConfigs:        make(map[string]*tls.Config),
+		passthroughRoutes: make(map[string]*PassthroughRoute),
+		enableHTTP2:       http2Enabled(),
 		enableHTTP3: http3Enabled(),
 	}
 }
@@ -806,6 +815,9 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 	defer p.mu.Unlock()
 
 	host := strings.ToLower(cfg.Host)
+	if _, exists := p.passthroughRoutes[host]; exists {
+		return VHostCloser{}, nil, fmt.Errorf("tls passthrough route already registered for host %q", host)
+	}
 	meteredProxy, route := p.newMeteredReverseProxy(cfg)
 
 	cert, err := tls.X509KeyPair([]byte(cfg.CertPEM), []byte(cfg.KeyPEM))
@@ -835,6 +847,50 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 	return VHostCloser{VHostProxy: p, Host: host, Tls: true, Route: route}, meteredProxy, nil
 }
 
+// AddHostWithTLSPassthrough registers an SNI-matched raw TLS passthrough route
+// on this VHostProxy without terminating TLS. Traffic whose TLS ClientHello SNI
+// matches host is forwarded end-to-end over TCP to the configured upstream pool.
+func (p *VHostProxy) AddHostWithTLSPassthrough(cfg RouteConfig) (VHostCloser, *PassthroughRoute, error) {
+	host := normalizeSNI(cfg.Host)
+	if host == "" {
+		return VHostCloser{}, nil, errors.New("tls passthrough requires a non-empty hostname")
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if _, exists := p.passthroughRoutes[host]; exists {
+		return VHostCloser{}, nil, fmt.Errorf("tls passthrough route already registered for host %q", host)
+	}
+	if len(p.tlsRoutes[host]) > 0 {
+		return VHostCloser{}, nil, fmt.Errorf("tls terminating route already registered for host %q", host)
+	}
+
+	route := &PassthroughRoute{
+		Host:      host,
+		Target:    cfg.Target,
+		Pool:      cfg.Pool,
+		Device:    cfg.Device,
+		ProxyName: cfg.ProxyName,
+	}
+	p.passthroughRoutes[host] = route
+	if p.device == nil && cfg.Device != nil {
+		p.device = cfg.Device
+	}
+
+	if err := p.Start(); err != nil {
+		delete(p.passthroughRoutes, host)
+		return VHostCloser{}, nil, err
+	}
+
+	targetStr := ""
+	if cfg.Target != nil {
+		targetStr = cfg.Target.String()
+	}
+	log.Info().Str("host", host).Int("port", p.port).Str("target", targetStr).Msg("TLS passthrough proxy configured")
+	return VHostCloser{VHostProxy: p, Host: host, Tls: true, Passthrough: true, PassthroughRoute: route}, route, nil
+}
+
 // AddHostWithACME registers an HTTP reverse proxy and enables ACME for the given host.
 //
 // The :80 listener is bound BEFORE CanPassACMEChallenge runs. Probing first
@@ -848,6 +904,9 @@ func (p *VHostProxy) AddHostWithTLS(cfg RouteConfig) (VHostCloser, *meter.Metere
 // the deferred Close.
 func (p *VHostProxy) AddHostWithACME(cfg RouteConfig) (VHostCloser, *meter.MeteredHTTPHandler, error) {
 	cfg.Host = strings.ToLower(cfg.Host)
+	if p.getPassthroughRoute(normalizeSNI(cfg.Host)) != nil {
+		return VHostCloser{}, &meter.MeteredHTTPHandler{}, fmt.Errorf("tls passthrough route already registered for host %q", cfg.Host)
+	}
 
 	// Bind the ACME challenge listener up front. The deferred Close runs on
 	// every return path: on probe failure it collapses the proxy (no other
@@ -956,7 +1015,7 @@ func (p *VHostProxy) ServeHTTP(w *meter.MeteredResponseWriter, r *meter.MeteredR
 	p.mu.RLock()
 	routes := p.routes[host]
 	tlsRoutes := p.tlsRoutes[host]
-	hasTLS := len(p.tlsRoutes) > 0
+	hasTLS := p.hasTLS()
 	h3up := p.h3 != nil
 	p.mu.RUnlock()
 
@@ -1032,7 +1091,19 @@ func (p *VHostProxy) findRoute(r *http.Request, routes []*Route) *Route {
 }
 
 func (p *VHostProxy) hasTLS() bool {
-	return len(p.tlsRoutes) > 0
+	return len(p.tlsRoutes) > 0 || len(p.passthroughRoutes) > 0
+}
+
+func (p *VHostProxy) hasPassthrough() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.passthroughRoutes) > 0
+}
+
+func (p *VHostProxy) getPassthroughRoute(host string) *PassthroughRoute {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.passthroughRoutes[host]
 }
 
 // serveH3 is the http.Handler for the HTTP/3 server. It mirrors ServeHTTP's
@@ -1193,8 +1264,11 @@ func (p *VHostProxy) Start() error {
 		}
 		if err != nil {
 			log.Error().Err(err).Int("port", p.port).Msg("VHost: Listen failed")
+			p.s = nil
 			return err
 		}
+
+		muxL := newSNIMuxListener(l, p)
 
 		// Serve HTTP/3 (QUIC) on UDP for the public edge, alongside the TCP
 		// h1/h2 listener. Internal WireGuard-netstack hosts (10.1.*) stay on
@@ -1213,18 +1287,20 @@ func (p *VHostProxy) Start() error {
 			// tlsConfig, enables h2, and serves. (On the default path below the
 			// counter wraps the TLS conn, hiding it from net/http — which is
 			// why h2 cannot be negotiated there.)
+			srv := p.s
 			log.Info().Str("addr", l.Addr().String()).Msg("VHost: listening tls (http/2 enabled)")
-			go func(rawListener net.Listener) {
-				if err := p.s.ServeTLSCounted(rawListener, tlsConfig); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			go func(s *meter.MeteredServer, rawListener net.Listener) {
+				if err := s.ServeTLSCounted(rawListener, tlsConfig); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					log.Error().Err(err).Int("port", p.port).Msg("VHost: tls (http/2) serve exited")
 				}
-			}(l)
+			}(srv, muxL)
 			return nil
 		}
 
-		l = tls.NewListener(l, tlsConfig)
-		log.Info().Str("addr", l.Addr().String()).Msg("VHost: listening tls")
-		go p.s.Serve(l)
+		srv := p.s
+		tlsL := tls.NewListener(muxL, tlsConfig)
+		log.Info().Str("addr", tlsL.Addr().String()).Msg("VHost: listening tls")
+		go srv.Serve(tlsL)
 		return nil
 	}
 
@@ -1245,8 +1321,9 @@ func (p *VHostProxy) Start() error {
 		log.Error().Err(err).Int("port", p.port).Msg("VHost: net.Listen failed")
 		return err
 	}
+	srv := p.s
 	log.Info().Str("addr", l.Addr().String()).Msg("VHost: listening tcp")
-	go p.s.Serve(l)
+	go srv.Serve(l)
 	return nil
 }
 

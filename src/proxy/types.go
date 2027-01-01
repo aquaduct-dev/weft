@@ -5,13 +5,13 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/aquaduct-dev/weft/src/internal/constants"
 	"github.com/aquaduct-dev/weft/src/proxy/pool"
-	"github.com/aquaduct-dev/weft/src/proxy/vhost/meter"
 	"github.com/aquaduct-dev/weft/wireguard"
 	"github.com/rs/zerolog/log"
 	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
@@ -210,10 +210,17 @@ func (p *UDPProxy) BytesTotal() uint64 {
 	return p.BytesRx() + p.BytesTx()
 }
 
-// VHostRouteProxy implements a layer-7 HTTP/HTTPS proxy with virtual host routing.
+type byteCounter interface {
+	BytesRx() uint64
+	BytesTx() uint64
+	BytesTotal() uint64
+}
+
+// VHostRouteProxy implements a layer-7 HTTP/HTTPS proxy (or SNI TLS passthrough
+// route) with virtual host routing.
 type VHostRouteProxy struct {
 	name    string
-	handler *meter.MeteredHTTPHandler
+	handler byteCounter
 	// Closer allows shutting down the specific vhost route.
 	Closer io.Closer
 	// Host is the hostname matched by this proxy.
@@ -224,6 +231,8 @@ type VHostRouteProxy struct {
 	BindIp string
 	// IsHTTPS indicates if the proxy expects TLS traffic.
 	IsHTTPS bool
+	// Passthrough indicates raw SNI TLS passthrough (no TLS termination).
+	Passthrough bool
 	// Rewrite is the path prefix rewrite rule.
 	Rewrite string
 	// Matchers are the rules used to select this route.
@@ -260,8 +269,11 @@ func (p *VHostRouteProxy) Conflicts(other Proxy) bool {
 		if p.BindIp == o.BindIp && p.Port == o.Port && p.IsHTTPS != o.IsHTTPS {
 			return true
 		}
-		// If BindIp, Port, Host, IsHTTPS are same, then check Rewrite, Matchers and Modifiers
-		if p.BindIp == o.BindIp && p.Port == o.Port && p.Host == o.Host && p.IsHTTPS == o.IsHTTPS {
+		// If BindIp, Port, Host, IsHTTPS are same, then check Passthrough, Rewrite, Matchers and Modifiers
+		if p.BindIp == o.BindIp && p.Port == o.Port && strings.EqualFold(p.Host, o.Host) && p.IsHTTPS == o.IsHTTPS {
+			if p.Passthrough || o.Passthrough {
+				return true
+			}
 			// Compare Rewrites
 			if p.Rewrite != o.Rewrite {
 				return false

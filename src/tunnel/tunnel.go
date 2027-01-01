@@ -135,7 +135,7 @@ func buildRemoteURL(localUrl *url.URL, hostname string, resp *types.ConnectRespo
 	}
 
 	switch strings.ToLower(localUrl.Scheme) {
-	case "tcp":
+	case "tcp", "tls":
 		remoteUrl.Scheme = "tcp"
 	case "http":
 		remoteUrl.Scheme = "http"

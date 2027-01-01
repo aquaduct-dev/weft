@@ -13,7 +13,6 @@ go_library(
         "//src/internal/util",
         "//src/proxy/pool",
         "//src/proxy/vhost",
-        "//src/proxy/vhost/meter",
         "//wireguard",
         "@com_github_rs_zerolog//log",
         "@dev_gvisor_gvisor//pkg/tcpip/adapters/gonet",
@@ -25,9 +24,11 @@ go_test(
     srcs = [
         "proxy_suite_test.go",
         "proxy_test.go",
+        "proxy_tls_passthrough_test.go",
     ],
     embed = [":proxy"],
     deps = [
+        "//src/internal/util",
         "//src/proxy/pool",
         "@com_github_onsi_ginkgo_v2//:ginkgo",
         "@com_github_onsi_gomega//:gomega",

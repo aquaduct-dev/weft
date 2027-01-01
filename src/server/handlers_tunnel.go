@@ -313,7 +313,7 @@ func (s *Server) connectResponse(p Peer) *types.ConnectResponse {
 // updateDNS points the tunnel's hostname at this server in Cloudflare, when
 // configured. Called once, when a tunnel's first endpoint registers.
 func (s *Server) updateDNS(req *types.ConnectRequest) {
-	if s.CloudflareToken == "" || req.Hostname == "" || (req.Protocol != "http" && req.Protocol != "https") {
+	if s.CloudflareToken == "" || req.Hostname == "" || (req.Protocol != "http" && req.Protocol != "https" && req.Protocol != "tls") {
 		return
 	}
 	if s.bindIP == "" || s.bindIP == "0.0.0.0" {

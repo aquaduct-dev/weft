@@ -410,7 +410,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 	proxyType := fmt.Sprintf("%s>%s", srcURL.Scheme, dstURL.Scheme)
 
 	switch proxyType {
-	case "tcp>tcp", "https>https", "http>tcp":
+	case "tcp>tcp", "https>https", "http>tcp", "tls>tcp":
 		util.RewriteHost(dstURL, bindIp)
 		addr, err := net.ResolveTCPAddr("tcp", dstURL.Host)
 		if err != nil {
@@ -568,6 +568,50 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 			started = true
 			return newProxy, nil
 		}
+
+	case "tcp>tls", "tls>tls":
+		port, err := util.ParsePort(dstURL.Host, 443)
+		if err != nil {
+			return nil, err
+		}
+
+		host := strings.TrimSuffix(strings.ToLower(dstURL.Hostname()), ".")
+		if host == "" {
+			return nil, fmt.Errorf("tls passthrough requires a non-empty hostname: %s", dstURL.String())
+		}
+
+		newProxy := &VHostRouteProxy{
+			Host:        host,
+			Port:        port,
+			BindIp:      bindIp,
+			IsHTTPS:     true,
+			Passthrough: true,
+			name:        proxyName,
+			instanceId:  generateInstanceId(),
+		}
+		for name, existingProxy := range p.proxies {
+			if newProxy.Conflicts(existingProxy) {
+				return nil, fmt.Errorf("proxy conflicts with %s: %w", name, ErrProxyConflict)
+			}
+		}
+
+		vhostProxy := p.VHostProxyManager.Proxy(bindIp, port)
+		closer, route, err := vhostProxy.AddHostWithTLSPassthrough(vhost.RouteConfig{
+			Host:      host,
+			Target:    srcURL,
+			Pool:      p.newPool(proxyName, srcURL),
+			Device:    device,
+			BindIP:    bindIp,
+			ProxyName: proxyName,
+		})
+		if err != nil {
+			return nil, err
+		}
+		newProxy.Closer = closer
+		newProxy.handler = route
+		p.proxies[proxyName] = newProxy
+		started = true
+		return newProxy, nil
 
 	default:
 		err = fmt.Errorf("unsupported proxy type: %s", proxyType)

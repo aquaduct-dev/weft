@@ -69,7 +69,7 @@ func EnsurePort(u *url.URL) error {
 		switch strings.ToLower(u.Scheme) {
 		case "http":
 			u.Host = net.JoinHostPort(u.Hostname(), "80")
-		case "https":
+		case "https", "tls":
 			u.Host = net.JoinHostPort(u.Hostname(), "443")
 		case "tcp", "udp":
 			// For tcp/udp we can't easily guess a default port if it's missing.
