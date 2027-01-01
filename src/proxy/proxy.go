@@ -410,7 +410,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 	proxyType := fmt.Sprintf("%s>%s", srcURL.Scheme, dstURL.Scheme)
 
 	switch proxyType {
-	case "tcp>tcp", "https>https", "http>tcp", "tls>tcp":
+	case "tcp>tcp", "http>tcp", "tls>tcp":
 		util.RewriteHost(dstURL, bindIp)
 		addr, err := net.ResolveTCPAddr("tcp", dstURL.Host)
 		if err != nil {
@@ -453,7 +453,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 		p.proxies[proxyName] = newProxy
 		started = true
 		return newProxy, nil
-	case "tcp>http", "http>http":
+	case "tcp>http", "http>http", "https>http":
 		dstPort, err := util.ParsePort(dstURL.Host, 80)
 		if err != nil {
 			return nil, err
@@ -500,7 +500,7 @@ func (p *ProxyManager) StartProxy(srcURL *url.URL, dstURL *url.URL, proxyName st
 		p.proxies[proxyName] = newProxy
 		started = true
 		return newProxy, nil
-	case "tcp>https", "http>https":
+	case "tcp>https", "http>https", "https>https":
 		port, err := util.ParsePort(dstURL.Host, 443)
 		if err != nil {
 			return nil, err

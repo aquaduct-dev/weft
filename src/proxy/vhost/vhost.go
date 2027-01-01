@@ -619,7 +619,7 @@ func NewVHostProxy(key VHostKey, manager *VHostProxyManager) *VHostProxy {
 		tlsConfigs:        make(map[string]*tls.Config),
 		passthroughRoutes: make(map[string]*PassthroughRoute),
 		enableHTTP2:       http2Enabled(),
-		enableHTTP3: http3Enabled(),
+		enableHTTP3:       http3Enabled(),
 	}
 }
 
@@ -672,6 +672,62 @@ type WGAwareRoundTripper struct {
 	transport *http.Transport
 }
 
+// serviceAccountCAPath is the standard Kubernetes in-cluster ServiceAccount CA
+// bundle path. When present, upstreamRootCAs appends it to a clone of the
+// system trust pool so https:// backends such as kubernetes.default.svc:443
+// verify cleanly via x509 without disabling certificate validation.
+var serviceAccountCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+
+func upstreamRootCAs() *x509.CertPool {
+	certPool, err := x509.SystemCertPool()
+	if err != nil || certPool == nil {
+		certPool = x509.NewCertPool()
+	}
+	var paths []string
+	if serviceAccountCAPath != "" {
+		paths = append(paths, serviceAccountCAPath)
+	}
+	if extra := strings.TrimSpace(os.Getenv("WEFT_UPSTREAM_CA_FILE")); extra != "" {
+		paths = append(paths, extra)
+	}
+	for _, p := range paths {
+		pemBytes, err := os.ReadFile(p)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				log.Warn().Err(err).Str("path", p).Msg("VHost: failed to read upstream CA bundle")
+			}
+			continue
+		}
+		if !certPool.AppendCertsFromPEM(pemBytes) {
+			log.Warn().Str("path", p).Msg("VHost: no valid PEM certificates found in upstream CA bundle")
+		}
+	}
+	return certPool
+}
+
+func newUpstreamHTTPSTransport() *http.Transport {
+	var base *http.Transport
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		base = dt.Clone()
+	} else {
+		base = &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 10,
+			IdleConnTimeout:     90 * time.Second,
+		}
+	}
+	base.TLSClientConfig = &tls.Config{
+		RootCAs:    upstreamRootCAs(),
+		MinVersion: tls.VersionTLS12,
+	}
+	// Keep upstream HTTPS hops on HTTP/1.1 so protocol upgrades (WebSocket /
+	// SPDY for kubectl exec, attach, port-forward) pass through
+	// httputil.ReverseProxy via 101 Switching Protocols.
+	base.ForceAttemptHTTP2 = false
+	base.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+	return base
+}
+
 // NewWGAwareRoundTripper creates a WGAwareRoundTripper with a reusable transport.
 // The transport is created once and reused for all requests to avoid goroutine leaks.
 //
@@ -688,7 +744,7 @@ func NewWGAwareRoundTripper(device *wireguard.UserspaceDevice, target *url.URL, 
 		target:    target,
 		proxyName: proxyName,
 	}
-	if device != nil && strings.HasPrefix(target.Host, "10.1") {
+	if device != nil && target != nil && strings.HasPrefix(target.Host, "10.1") {
 		dialOne := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := device.NetStack.DialContext(ctx, network, addr)
 			if err != nil {
@@ -711,6 +767,16 @@ func NewWGAwareRoundTripper(device *wireguard.UserspaceDevice, target *url.URL, 
 			MaxIdleConnsPerHost: 10,
 			IdleConnTimeout:     90 * time.Second,
 		}
+		if strings.EqualFold(target.Scheme, "https") {
+			w.transport.TLSClientConfig = &tls.Config{
+				RootCAs:    upstreamRootCAs(),
+				MinVersion: tls.VersionTLS12,
+			}
+			w.transport.ForceAttemptHTTP2 = false
+			w.transport.TLSNextProto = make(map[string]func(authority string, c *tls.Conn) http.RoundTripper)
+		}
+	} else if target != nil && strings.EqualFold(target.Scheme, "https") {
+		w.transport = newUpstreamHTTPSTransport()
 	}
 	return w
 }

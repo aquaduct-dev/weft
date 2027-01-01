@@ -34,6 +34,7 @@ go_test(
         "challenge_listener_test.go",
         "challenge_proxy_test.go",
         "http_redirect_test.go",
+        "https_upstream_test.go",
         "path_prefix_test.go",
         "probe_test.go",
         "tls_passthrough_test.go",
